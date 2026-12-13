@@ -22,8 +22,9 @@ use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, CreateSolidBrush, DeleteDC, DeleteObject, FillRect,
-    GetDC, ReleaseDC, SelectObject, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER,
-    BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HDC,
+    GetDC, GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, ReleaseDC, SelectObject,
+    AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS,
+    HDC, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -83,6 +84,7 @@ struct PinPrefs {
     elevated_card: bool,
     double_click: PinDoubleClick,
     default_topmost: bool,
+    pin_border: rustpin_core::Rgba,
 }
 
 impl Default for PinPrefs {
@@ -91,6 +93,7 @@ impl Default for PinPrefs {
             elevated_card: true,
             double_click: PinDoubleClick::Close,
             default_topmost: true,
+            pin_border: crate::theme::current().pin_border,
         }
     }
 }
@@ -107,7 +110,7 @@ struct PinChromeMetrics {
 impl PinChromeMetrics {
     const fn for_style(elevated: bool) -> Self {
         if elevated {
-            // 参考 PixPin 贴图效果：紧贴原图的 1px 主题蓝边框 + 四周柔和对称蓝色外发光光晕，零多余白边。
+            // 参考 PixPin 贴图效果：紧贴原图的 1px 主题边框 + 四周柔和对称外发光光晕，零多余白边。
             Self {
                 shadow_x: 12,
                 shadow_top: 12,
@@ -148,7 +151,7 @@ pub fn set_controller_hwnd(hwnd: HWND) {
     CONTROLLER_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
 }
 
-/// 同步设置中心的贴图偏好（外观卡片背景、双击行为、默认置顶），并实时刷新所有已打开的贴图外观。
+/// 同步设置中心的贴图偏好（外观卡片背景、双击行为、默认置顶、主题强调色），并实时刷新所有已打开的贴图外观。
 pub fn apply_pin_preferences(card_style: &str, double_click: &str, default_topmost: bool) {
     let next = PinPrefs {
         elevated_card: card_style != "minimal",
@@ -158,6 +161,7 @@ pub fn apply_pin_preferences(card_style: &str, double_click: &str, default_topmo
             _ => PinDoubleClick::Close,
         },
         default_topmost,
+        pin_border: crate::theme::current().pin_border,
     };
     let prev = PIN_PREFS.with(|slot| {
         let mut guard = slot.borrow_mut();
@@ -166,7 +170,7 @@ pub fn apply_pin_preferences(card_style: &str, double_click: &str, default_topmo
         old
     });
 
-    if prev.elevated_card != next.elevated_card {
+    if prev.elevated_card != next.elevated_card || prev.pin_border != next.pin_border {
         let hwnds: Vec<HWND> = ACTIVE_PINS.with(|v| v.borrow().clone());
         for hwnd in hwnds {
             unsafe {
@@ -209,14 +213,38 @@ pub fn replace_pin_frame(hwnd: HWND, new_frame: CapturedFrame) -> bool {
             return false;
         }
         let state = &mut *ptr;
+        let m = state.metrics();
+        let next_pos = POINT {
+            x: new_frame.bounds.x - m.img_offset_x(),
+            y: new_frame.bounds.y - m.img_offset_y(),
+        };
         state.frame = new_frame;
-        if !state.collapsed {
-            resize_centered(hwnd, state);
-        } else {
-            present_layered_pin(hwnd, state, None);
-        }
+        state.scale = 1.0;
+        state.collapsed = false;
+        state.hovered = false;
+        present_layered_pin(hwnd, state, Some(next_pos));
         let _ = ShowWindow(hwnd, SW_SHOWNA);
         true
+    }
+}
+
+/// 若贴图窗口当前可见则暂存隐藏（供按 E 二次标注抓屏前消除缩放底图/阴影残影），返回是否执行了隐藏。
+pub fn hide_pin_if_visible(hwnd: HWND) -> bool {
+    unsafe {
+        if IsWindow(hwnd).as_bool() && IsWindowVisible(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+            return true;
+        }
+    }
+    false
+}
+
+/// 若贴图窗口仍存在，恢复其悬浮显示（例如二次标注被取消时）。
+pub fn show_pin_if_alive(hwnd: HWND) {
+    unsafe {
+        if IsWindow(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_SHOWNA);
+        }
     }
 }
 
@@ -242,6 +270,7 @@ struct PinState {
     frame: CapturedFrame,
     scale: f32,
     opacity: u8,
+    pre_click_through_opacity: Option<u8>,
     collapsed: bool,
     topmost: bool,
     elevated_card: bool,
@@ -250,6 +279,19 @@ struct PinState {
 }
 
 impl PinState {
+    fn enter_click_through(&mut self) {
+        if self.pre_click_through_opacity.is_none() {
+            self.pre_click_through_opacity = Some(self.opacity);
+        }
+        self.opacity = self.opacity.min(178);
+        self.hovered = false;
+    }
+
+    fn leave_click_through(&mut self) {
+        if let Some(prev) = self.pre_click_through_opacity.take() {
+            self.opacity = prev;
+        }
+    }
     fn display_image_size(&self) -> (i32, i32) {
         if self.collapsed {
             let fw = self.frame.width() as f32;
@@ -289,6 +331,7 @@ pub fn spawn_pin_window(frame: CapturedFrame) -> Result<(), windows::core::Error
         frame,
         scale: 1.0,
         opacity: 255,
+        pre_click_through_opacity: None,
         collapsed: false,
         topmost: prefs.default_topmost,
         elevated_card: prefs.elevated_card,
@@ -343,6 +386,62 @@ pub fn spawn_pin_window(frame: CapturedFrame) -> Result<(), windows::core::Error
     Ok(())
 }
 
+fn monitor_work_area_for_window(hwnd: HWND) -> RECT {
+    let mut mi = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe {
+        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            return mi.rcWork;
+        }
+    }
+    RECT {
+        left: 0,
+        top: 0,
+        right: 1920,
+        bottom: 1080,
+    }
+}
+
+fn monitor_work_area_for_point(pt: POINT) -> RECT {
+    let mut mi = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe {
+        let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            return mi.rcWork;
+        }
+    }
+    RECT {
+        left: 0,
+        top: 0,
+        right: 1920,
+        bottom: 1080,
+    }
+}
+
+/// 将贴图居中显示在指定参考窗口所在的显示器工作区内（避免从 `(0,0)` 生成导致发光阴影被裁切）。
+pub fn spawn_pin_window_centered(
+    mut frame: CapturedFrame,
+    anchor_hwnd: HWND,
+) -> Result<(), windows::core::Error> {
+    let work = monitor_work_area_for_window(anchor_hwnd);
+    let margin = 16;
+    let w = frame.width() as i32;
+    let h = frame.height() as i32;
+    let cx = work.left + ((work.right - work.left) - w) / 2;
+    let cy = work.top + ((work.bottom - work.top) - h) / 2;
+    let max_x = (work.right - w - margin).max(work.left + margin);
+    let max_y = (work.bottom - h - margin).max(work.top + margin);
+    frame.bounds.x = cx.clamp(work.left + margin, max_x);
+    frame.bounds.y = cy.clamp(work.top + margin, max_y);
+    spawn_pin_window(frame)
+}
+
 /// 将剪贴板中的图片、纯文本或 HEX 颜色值一键贴图到当前鼠标位置。
 pub fn pin_from_clipboard() -> Result<bool, windows::core::Error> {
     let content = match read_clipboard_content() {
@@ -357,10 +456,14 @@ pub fn pin_from_clipboard() -> Result<bool, windows::core::Error> {
     let mut frame = match content {
         ClipboardContent::Image(f) => f,
         ClipboardContent::Text(text) => {
-            if let Some(color) = parse_hex_color(text.trim()) {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                return Ok(false);
+            }
+            if let Some(color) = parse_hex_color(trimmed) {
                 render_color_card(color)
             } else {
-                render_text_card(text.trim())
+                render_text_card(trimmed)
             }
         }
     };
@@ -369,8 +472,14 @@ pub fn pin_from_clipboard() -> Result<bool, windows::core::Error> {
     unsafe {
         let _ = GetCursorPos(&mut pt);
     }
-    frame.bounds.x = pt.x - (frame.width() as i32) / 2;
-    frame.bounds.y = pt.y - (frame.height() as i32) / 2;
+    let work = monitor_work_area_for_point(pt);
+    let margin = 16;
+    let w = frame.width() as i32;
+    let h = frame.height() as i32;
+    let max_x = (work.right - w - margin).max(work.left + margin);
+    let max_y = (work.bottom - h - margin).max(work.top + margin);
+    frame.bounds.x = (pt.x - w / 2).clamp(work.left + margin, max_x);
+    frame.bounds.y = (pt.y - h / 2).clamp(work.top + margin, max_y);
     spawn_pin_window(frame)?;
     Ok(true)
 }
@@ -387,7 +496,7 @@ pub fn restore_last_pin() -> Result<bool, windows::core::Error> {
     }
 }
 
-/// 解除所有处于鼠标穿透状态的贴图窗口。
+/// 解除所有处于鼠标穿透状态的贴图窗口，恢复各自穿透前的透明度设置。
 pub fn disable_all_click_through() {
     let hwnds: Vec<HWND> = CLICK_THROUGH_HWNDS.with(|v| std::mem::take(&mut *v.borrow_mut()));
     for hwnd in hwnds {
@@ -401,7 +510,7 @@ pub fn disable_all_click_through() {
                 let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut PinState;
                 if !ptr.is_null() {
                     let state = &mut *ptr;
-                    state.opacity = 255;
+                    state.leave_click_through();
                     present_layered_pin(hwnd, state, None);
                 }
             }
@@ -753,21 +862,31 @@ unsafe fn request_annotate_pin(hwnd: HWND, state: &PinState) {
     let mut frame = state.frame.clone();
     let mut rc = RECT::default();
     if GetWindowRect(hwnd, &mut rc).is_ok() {
-        frame.bounds.x = rc.left + m.img_offset_x();
-        frame.bounds.y = rc.top + m.img_offset_y();
+        if (state.scale - 1.0).abs() > 0.01 {
+            frame.bounds.x = (rc.left + rc.right) / 2 - frame.width() as i32 / 2;
+            frame.bounds.y = (rc.top + rc.bottom) / 2 - frame.height() as i32 / 2;
+        } else {
+            frame.bounds.x = rc.left + m.img_offset_x();
+            frame.bounds.y = rc.top + m.img_offset_y();
+        }
     }
     let payload = Box::into_raw(Box::new((hwnd, frame)));
-    let _ = PostMessageW(
+    if PostMessageW(
         HWND(ctrl_raw as *mut _),
         WM_PIN_ANNOTATE,
         WPARAM(0),
         LPARAM(payload as isize),
-    );
+    )
+    .is_err()
+    {
+        drop(Box::from_raw(payload));
+    }
 }
 
 unsafe fn reset_pin_view(hwnd: HWND, state: &mut PinState) {
     state.scale = 1.0;
     state.opacity = 255;
+    state.pre_click_through_opacity = None;
     state.collapsed = false;
     resize_centered(hwnd, state);
 }
@@ -809,10 +928,14 @@ fn save_pin(hwnd: HWND, state: &PinState) {
 unsafe fn enable_click_through(hwnd: HWND, state: &mut PinState) {
     let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
     SetWindowLongW(hwnd, GWL_EXSTYLE, (ex | WS_EX_TRANSPARENT.0) as i32);
-    state.opacity = state.opacity.min(178);
-    state.hovered = false;
+    state.enter_click_through();
     present_layered_pin(hwnd, state, None);
-    CLICK_THROUGH_HWNDS.with(|v| v.borrow_mut().push(hwnd));
+    CLICK_THROUGH_HWNDS.with(|v| {
+        let mut list = v.borrow_mut();
+        if !list.contains(&hwnd) {
+            list.push(hwnd);
+        }
+    });
 }
 
 unsafe fn toggle_collapse(hwnd: HWND, state: &mut PinState) {
@@ -1041,31 +1164,54 @@ fn compose_pin_card_premul(
     let img_y = m.img_offset_y();
 
     // 边框与外发光配色：
-    // - 蓝光晕模式（默认）置顶时采用清澈主题蓝细边框 + 对称蓝色光晕，深色/浅色屏幕均可清晰分离；
+    // - 主题光晕模式（默认）置顶时采用当前主题强调色细边框 + 对称主题光晕，深色/浅色屏幕均可清晰分离；
     // - 取消置顶或极简模式采用低饱和中性灰影。
-    let use_blue_glow = elevated_card && topmost;
+    let th = crate::theme::current();
+    let use_accent_glow = elevated_card && topmost;
     let border_rgb: (f32, f32, f32, f32) = if hovered {
-        (66.0, 152.0, 255.0, 0.98)
-    } else if use_blue_glow {
-        (43.0, 127.0, 255.0, 0.94)
+        (
+            th.pin_border_hover.r as f32,
+            th.pin_border_hover.g as f32,
+            th.pin_border_hover.b as f32,
+            0.98,
+        )
+    } else if use_accent_glow {
+        (
+            th.pin_border.r as f32,
+            th.pin_border.g as f32,
+            th.pin_border.b as f32,
+            0.94,
+        )
     } else if topmost {
         (110.0, 124.0, 145.0, 0.80)
     } else {
         (134.0, 146.0, 165.0, 0.72)
     };
 
-    let (glow_r, glow_g, glow_b, glow_peak, glow_sigma) = if use_blue_glow {
+    let (glow_r, glow_g, glow_b, glow_peak, glow_sigma) = if use_accent_glow {
         if hovered {
-            (46.0f32, 138.0f32, 255.0f32, 0.60f32, 5.1f32)
+            (
+                th.pin_glow_hover.r as f32,
+                th.pin_glow_hover.g as f32,
+                th.pin_glow_hover.b as f32,
+                0.60f32,
+                5.1f32,
+            )
         } else {
-            (37.0f32, 124.0f32, 255.0f32, 0.48f32, 4.7f32)
+            (
+                th.pin_glow.r as f32,
+                th.pin_glow.g as f32,
+                th.pin_glow.b as f32,
+                0.48f32,
+                4.7f32,
+            )
         }
     } else if elevated_card {
         (24.0, 32.0, 48.0, 0.28, 4.8)
     } else {
         (15.0, 23.0, 42.0, 0.20, 3.4)
     };
-    let dark_ambient_peak = if use_blue_glow { 0.14f32 } else { 0.0f32 };
+    let dark_ambient_peak = if use_accent_glow { 0.14f32 } else { 0.0f32 };
 
     // 第一阶段：绘制外圈柔和外发光投影与紧贴截图的 1px 精致边框（跳过内部截图区，零多余开销）。
     for py in 0..win_h {
@@ -1279,13 +1425,14 @@ fn render_card_bitmap(w: i32, h: i32, swatch: Option<Rgba>, text: &str) -> Captu
         ..Default::default()
     };
 
+    let th = crate::theme::current();
     let mut bgra = vec![255u8; (w as usize) * (h as usize) * 4];
     unsafe {
         let dc = CreateCompatibleDC(HDC::default());
         let mut bits = null_mut();
         if let Ok(bmp) = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
             let prev_bmp = SelectObject(dc, bmp);
-            let bg_brush = CreateSolidBrush(COLORREF(0x00FF_FFFF));
+            let bg_brush = CreateSolidBrush(COLORREF(th.surface_colorref()));
             let full_rc = RECT {
                 left: 0,
                 top: 0,
@@ -1325,7 +1472,7 @@ fn render_card_bitmap(w: i32, h: i32, swatch: Option<Rgba>, text: &str) -> Captu
                 text,
                 if swatch.is_some() { 14.5 } else { 15.0 },
                 swatch.is_some(),
-                Rgba::new(0x1F, 0x23, 0x29, 0xFF),
+                th.toolbar_icon,
             );
 
             let slice = std::slice::from_raw_parts(bits as *const u8, bgra.len());
@@ -1423,5 +1570,34 @@ mod tests {
         let top_left_img =
             (m.img_offset_y() as usize * win_w as usize + m.img_offset_x() as usize) * 4;
         assert_eq!(&buf[top_left_img..top_left_img + 4], &[30, 28, 26, 255]);
+    }
+
+    #[test]
+    fn click_through_preserves_custom_opacity() {
+        let mut st = PinState {
+            frame: sample_2x3_frame(),
+            scale: 1.0,
+            opacity: 120,
+            pre_click_through_opacity: None,
+            collapsed: false,
+            topmost: true,
+            elevated_card: true,
+            hovered: true,
+            tracking_mouse: false,
+        };
+        st.enter_click_through();
+        assert_eq!(st.opacity, 120);
+        assert_eq!(st.pre_click_through_opacity, Some(120));
+        assert!(!st.hovered);
+        st.leave_click_through();
+        assert_eq!(st.opacity, 120);
+        assert_eq!(st.pre_click_through_opacity, None);
+
+        st.opacity = 210;
+        st.enter_click_through();
+        assert_eq!(st.opacity, 178);
+        assert_eq!(st.pre_click_through_opacity, Some(210));
+        st.leave_click_through();
+        assert_eq!(st.opacity, 210);
     }
 }

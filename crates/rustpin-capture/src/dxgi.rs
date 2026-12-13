@@ -1,5 +1,6 @@
 use rustpin_core::color::f16_hdr_to_srgb_u8;
 use rustpin_core::{CapturedFrame, PhysicalRect};
+use tracing::warn;
 use windows::core::Interface;
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0};
 use windows::Win32::Graphics::Direct3D11::{
@@ -66,34 +67,57 @@ pub fn capture_dxgi(virtual_bounds: PhysicalRect) -> Result<CapturedFrame, Captu
             if !desc.AttachedToDesktop.as_bool() {
                 continue;
             }
-            // 竖屏/旋转屏幕的输出帧为未旋转传感器方向，交由 GDI 兜底保证坐标严格对齐。
-            if desc.Rotation != DXGI_MODE_ROTATION_IDENTITY {
-                return Err(CaptureError::DxgiUnavailable(
-                    "rotated display uses GDI fallback".into(),
-                ));
-            }
-
-            let (device, context) = match &device_pair {
-                Some(pair) => pair,
-                None => {
-                    let base_adapter: IDXGIAdapter = adapter.cast()?;
-                    device_pair = Some(create_d3d11_device(&base_adapter)?);
-                    device_pair.as_ref().unwrap()
-                }
-            };
-
-            let duplication = create_duplication(&output, device)?;
             let r = desc.DesktopCoordinates;
             let output_rect = PhysicalRect::from_ltrb(r.left, r.top, r.right, r.bottom);
-            capture_output_into(
-                device,
-                context,
-                &duplication,
-                output_rect,
-                virtual_bounds,
-                &mut canvas,
-            )?;
-            captured_outputs += 1;
+
+            // 竖屏/旋转屏幕仅对该显示输出走 GDI 兜底保证坐标对齐，避免连带未旋转的 HDR 主屏失去 ACES 色调映射。
+            if desc.Rotation != DXGI_MODE_ROTATION_IDENTITY {
+                warn!(
+                    rotation = desc.Rotation.0,
+                    x = output_rect.x,
+                    y = output_rect.y,
+                    "display output is rotated, falling back only this output to GDI"
+                );
+                crate::gdi::capture_gdi_into(output_rect, virtual_bounds, &mut canvas)?;
+                captured_outputs += 1;
+                continue;
+            }
+
+            let per_output_res: Result<(), CaptureError> = (|| {
+                let (device, context) = match &device_pair {
+                    Some(pair) => pair,
+                    None => {
+                        let base_adapter: IDXGIAdapter = adapter.cast()?;
+                        device_pair = Some(create_d3d11_device(&base_adapter)?);
+                        device_pair.as_ref().unwrap()
+                    }
+                };
+
+                let duplication = create_duplication(&output, device)?;
+                capture_output_into(
+                    device,
+                    context,
+                    &duplication,
+                    output_rect,
+                    virtual_bounds,
+                    &mut canvas,
+                )
+            })();
+
+            match per_output_res {
+                Ok(()) => {
+                    captured_outputs += 1;
+                }
+                Err(err) => {
+                    warn!(
+                        x = output_rect.x,
+                        y = output_rect.y,
+                        "DXGI capture failed for display output ({err}), falling back this output to GDI"
+                    );
+                    crate::gdi::capture_gdi_into(output_rect, virtual_bounds, &mut canvas)?;
+                    captured_outputs += 1;
+                }
+            }
         }
     }
 

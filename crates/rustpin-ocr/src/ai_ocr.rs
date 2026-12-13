@@ -255,6 +255,14 @@ pub(crate) fn build_text_request_body(
     }
 }
 
+fn is_bare_origin(url: &str) -> bool {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .unwrap_or(url);
+    !rest.is_empty() && !rest.contains('/')
+}
+
 /// 按所选协议自动补全基础 URL 的默认路径（若用户已填写完整端点路径则原样保留）。
 pub(crate) fn normalize_endpoint(protocol: AiApiProtocol, raw: &str) -> String {
     let trimmed = raw.trim().trim_end_matches('/');
@@ -269,6 +277,8 @@ pub(crate) fn normalize_endpoint(protocol: AiApiProtocol, raw: &str) -> String {
                 || lower.ends_with("/responses")
             {
                 trimmed.to_string()
+            } else if is_bare_origin(trimmed) {
+                format!("{trimmed}/v1/chat/completions")
             } else {
                 format!("{trimmed}/chat/completions")
             }
@@ -841,8 +851,19 @@ mod tests {
     #[test]
     fn normalizes_protocol_endpoints() {
         assert_eq!(
+            normalize_endpoint(AiApiProtocol::OpenAi, "https://api.openai.com"),
+            "https://api.openai.com/v1/chat/completions"
+        );
+        assert_eq!(
             normalize_endpoint(AiApiProtocol::OpenAi, "https://example.com/v1"),
             "https://example.com/v1/chat/completions"
+        );
+        assert_eq!(
+            normalize_endpoint(
+                AiApiProtocol::OpenAi,
+                "https://open.bigmodel.cn/api/paas/v4"
+            ),
+            "https://open.bigmodel.cn/api/paas/v4/chat/completions"
         );
         assert_eq!(
             normalize_endpoint(AiApiProtocol::Ollama, "http://127.0.0.1:11434"),

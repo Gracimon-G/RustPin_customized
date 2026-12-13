@@ -13,6 +13,7 @@ use rustpin_platform::local_datetime_stamp;
 
 use crate::canvas::{
     ArrowStyle, LineStyle, MosaicEffect, ShapeKind, StepFormat, StrokeMode, COLOR_PALETTE,
+    PALETTE_LEN,
 };
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -22,7 +23,7 @@ const RUN_VALUE_NAME: &str = "RustPin";
 /// 标注工具样式持久化偏好（粗细、颜色、线型、箭头、圆角、字号、序号、马赛克、水印与子工具记忆）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AnnotationPrefs {
-    pub palette: [Rgba; 6],
+    pub palette: [Rgba; PALETTE_LEN],
     pub color: Rgba,
     pub thickness: u32,
     pub shape_kind: ShapeKind,
@@ -94,6 +95,8 @@ pub struct AppConfig {
     pub save_dir: String,
     pub file_prefix: String,
     pub save_name_format: String,
+    pub ui_theme: String,
+    pub ui_accent: String,
     pub pin_card_style: String,
     pub pin_double_click: String,
     pub pin_default_topmost: bool,
@@ -129,6 +132,8 @@ impl Default for AppConfig {
             save_dir: default_save_dir().to_string_lossy().into_owned(),
             file_prefix: "RustPin".into(),
             save_name_format: "datetime".into(),
+            ui_theme: crate::theme::DEFAULT_THEME_KEY.into(),
+            ui_accent: crate::theme::DEFAULT_ACCENT_HEX.into(),
             pin_card_style: "elevated".into(),
             pin_double_click: "close".into(),
             pin_default_topmost: true,
@@ -144,7 +149,7 @@ impl Default for AppConfig {
             ai_ocr_model: String::new(),
             ai_ocr_api_key: String::new(),
             auto_start: false,
-            update_source: "cnb".into(),
+            update_source: "auto".into(),
             show_shortcut_guide: true,
             default_window_snap: false,
             history_limit: 50,
@@ -189,10 +194,7 @@ impl AppConfig {
     }
 
     pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::write(path, self.to_toml_string())
+        write_file_atomic(path, self.to_toml_string().as_bytes())
     }
 
     /// 记录最近取色值（去重并置顶，最多保留 10 条）。
@@ -280,6 +282,11 @@ impl AppConfig {
         out.push_str(&format!(
             "save_name_format = \"{}\"\n",
             escape_toml(&self.save_name_format)
+        ));
+        out.push_str(&format!("ui_theme = \"{}\"\n", escape_toml(&self.ui_theme)));
+        out.push_str(&format!(
+            "ui_accent = \"{}\"\n",
+            escape_toml(&self.ui_accent)
         ));
         out.push_str(&format!(
             "pin_card_style = \"{}\"\n",
@@ -509,6 +516,20 @@ impl AppConfig {
                         cfg.save_name_format = s;
                     }
                 }
+                "ui_theme" => {
+                    let s = unescape_toml(val);
+                    if matches!(
+                        s.as_str(),
+                        "solarized_light" | "office_light" | "slate_light"
+                    ) {
+                        cfg.ui_theme = s;
+                    }
+                }
+                "ui_accent" => {
+                    if let Some(hex) = crate::theme::normalize_accent_hex(&unescape_toml(val)) {
+                        cfg.ui_accent = hex;
+                    }
+                }
                 "pin_card_style" => {
                     let s = unescape_toml(val);
                     if matches!(s.as_str(), "elevated" | "minimal") {
@@ -551,7 +572,7 @@ impl AppConfig {
                 "update_source" => {
                     let s = unescape_toml(val);
                     if matches!(s.as_str(), "auto" | "cnb" | "github") {
-                        cfg.update_source = if s == "auto" { "cnb".into() } else { s };
+                        cfg.update_source = s;
                     }
                 }
                 "ai_ocr_endpoint" => cfg.ai_ocr_endpoint = unescape_toml(val),
@@ -587,11 +608,29 @@ impl AppConfig {
                     }
                 }
                 "anno_palette" => {
+                    const LEGACY_DEFAULT_SIX: [Rgba; 6] = [
+                        Rgba::new(0xD9, 0x4B, 0x38, 0xFF),
+                        Rgba::new(0xE5, 0xC1, 0x58, 0xFF),
+                        Rgba::new(0x68, 0xAD, 0x64, 0xFF),
+                        Rgba::new(0x5D, 0x92, 0xE8, 0xFF),
+                        Rgba::new(0x1F, 0x23, 0x29, 0xFF),
+                        Rgba::new(0xFF, 0xFF, 0xFF, 0xFF),
+                    ];
                     let s = unescape_toml(val);
-                    let parsed: Vec<Rgba> =
-                        s.split(',').filter_map(parse_hex_rgb).take(6).collect();
-                    if parsed.len() == 6 {
+                    let parsed: Vec<Rgba> = s
+                        .split(',')
+                        .filter_map(parse_hex_rgb)
+                        .take(PALETTE_LEN)
+                        .collect();
+                    if parsed.len() == PALETTE_LEN {
                         cfg.annotation.palette.copy_from_slice(&parsed);
+                    } else if parsed.len() == 6 {
+                        if parsed.as_slice() == LEGACY_DEFAULT_SIX {
+                            cfg.annotation.palette = COLOR_PALETTE;
+                        } else {
+                            cfg.annotation.palette[..6].copy_from_slice(&parsed);
+                            cfg.annotation.palette[6..].copy_from_slice(&COLOR_PALETTE[6..]);
+                        }
                     }
                 }
                 "anno_color" => {
@@ -764,8 +803,73 @@ fn default_save_dir() -> PathBuf {
     PathBuf::from("RustPinCaptures")
 }
 
+static ATOMIC_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn write_file_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let fname = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("config.toml");
+    let seq = ATOMIC_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".{fname}.{}.{seq}.tmp", std::process::id()));
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = fs::File::create(&tmp_path)?;
+        std::io::Write::write_all(&mut file, bytes)?;
+        let _ = file.sync_all();
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    let mut last_err = None;
+    for attempt in 0..3 {
+        match fs::rename(&tmp_path, path) {
+            Ok(()) => return Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied && attempt + 1 < 3 => {
+                last_err = Some(err);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(err) => {
+                last_err = Some(err);
+                break;
+            }
+        }
+    }
+    let _ = fs::remove_file(&tmp_path);
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("atomic rename failed")))
+}
+
 fn escape_toml(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{0008}' => out.push_str("\\b"),
+            '\u{000C}' => out.push_str("\\f"),
+            c if (c as u32) < 0x20 || c == '\u{007F}' => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{:04X}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 fn unescape_toml(raw: &str) -> String {
@@ -774,7 +878,65 @@ fn unescape_toml(raw: &str) -> String {
         .strip_prefix('"')
         .and_then(|s| s.strip_suffix('"'))
         .unwrap_or(trimmed);
-    inner.replace("\\\"", "\"").replace("\\\\", "\\")
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('\\') => out.push('\\'),
+            Some('"') => out.push('"'),
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('t') => out.push('\t'),
+            Some('b') => out.push('\u{0008}'),
+            Some('f') => out.push('\u{000C}'),
+            Some('u') => {
+                let mut hex = String::with_capacity(4);
+                for _ in 0..4 {
+                    if let Some(c) = chars.next() {
+                        hex.push(c);
+                    }
+                }
+                if hex.len() == 4 {
+                    if let Some(decoded) =
+                        u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32)
+                    {
+                        out.push(decoded);
+                        continue;
+                    }
+                }
+                out.push_str("\\u");
+                out.push_str(&hex);
+            }
+            Some('U') => {
+                let mut hex = String::with_capacity(8);
+                for _ in 0..8 {
+                    if let Some(c) = chars.next() {
+                        hex.push(c);
+                    }
+                }
+                if hex.len() == 8 {
+                    if let Some(decoded) =
+                        u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32)
+                    {
+                        out.push(decoded);
+                        continue;
+                    }
+                }
+                out.push_str("\\U");
+                out.push_str(&hex);
+            }
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
 }
 
 fn format_hex_rgb(c: Rgba) -> String {
@@ -922,6 +1084,8 @@ mod tests {
             save_dir: r"C:\Users\Demo\Pictures\RustPin".into(),
             file_prefix: "Shot".into(),
             save_name_format: "timestamp".into(),
+            ui_theme: "office_light".into(),
+            ui_accent: "#6C71C4".into(),
             pin_card_style: "minimal".into(),
             pin_double_click: "reset".into(),
             pin_default_topmost: false,
@@ -949,10 +1113,12 @@ mod tests {
             annotation: AnnotationPrefs {
                 palette: [
                     Rgba::new(0xD8, 0x4A, 0x2F, 0xCC),
-                    Rgba::new(0xE5, 0xC1, 0x58, 0xFF),
-                    Rgba::new(0x68, 0xAD, 0x64, 0xFF),
-                    Rgba::new(0x5D, 0x92, 0xE8, 0xFF),
+                    Rgba::new(0x26, 0x8B, 0xD2, 0xFF),
                     Rgba::new(0x1F, 0x23, 0x29, 0xFF),
+                    Rgba::new(0x6C, 0x71, 0xC4, 0xFF),
+                    Rgba::new(0x68, 0xAD, 0x64, 0xFF),
+                    Rgba::new(0xE5, 0xC1, 0x58, 0xFF),
+                    Rgba::new(0x2A, 0xA1, 0x98, 0xFF),
                     Rgba::new(0xFF, 0xFF, 0xFF, 0xFF),
                 ],
                 color: Rgba::new(0x5D, 0x92, 0xE8, 0xCC),
@@ -1004,5 +1170,67 @@ mod tests {
         cfg.push_recent_color("#000005");
         assert_eq!(cfg.recent_colors.len(), 10);
         assert_eq!(cfg.recent_colors[0], "#000005");
+    }
+
+    #[test]
+    fn toml_escaping_handles_newlines_tabs_quotes_and_literal_backslashes() {
+        let mut cfg = AppConfig::default();
+        cfg.annotation.watermark_text = "内部\\机密\n第二行\r\n\t\"引号\"\\n".into();
+        let toml = cfg.to_toml_string();
+        assert!(!toml.contains("内部\\机密\n"));
+        let parsed = AppConfig::from_toml_str(&toml);
+        assert_eq!(
+            parsed.annotation.watermark_text,
+            cfg.annotation.watermark_text
+        );
+    }
+
+    #[test]
+    fn save_to_writes_atomically_and_replaces_existing_file() {
+        let uniq = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("rustpin_cfg_atomic_{uniq}"));
+        let path = dir.join("config.toml");
+
+        let mut cfg = AppConfig::default();
+        cfg.annotation.watermark_text = "第1版\n多行".into();
+        cfg.save_to(&path).unwrap();
+        assert_eq!(AppConfig::load_from(&path), cfg);
+
+        cfg.annotation.watermark_text = "第2版\t更新".into();
+        cfg.save_to(&path).unwrap();
+        assert_eq!(AppConfig::load_from(&path), cfg);
+
+        let left_tmp = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|e| e.file_name().to_string_lossy().ends_with(".tmp"));
+        assert!(!left_tmp);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_six_color_palette_migrates_to_eight_slots() {
+        let legacy_default = "anno_palette = \"#D94B38,#E5C158,#68AD64,#5D92E8,#1F2329,#FFFFFF\"\n";
+        let cfg = AppConfig::from_toml_str(legacy_default);
+        assert_eq!(cfg.annotation.palette, COLOR_PALETTE);
+        assert_eq!(cfg.ui_theme, "solarized_light");
+        assert_eq!(cfg.ui_accent, "#268BD2");
+
+        let legacy_custom = "anno_palette = \"#112233,#445566,#778899,#AABBCC,#DDEEFF,#101010\"\n";
+        let cfg_custom = AppConfig::from_toml_str(legacy_custom);
+        assert_eq!(
+            cfg_custom.annotation.palette[0],
+            Rgba::new(0x11, 0x22, 0x33, 0xFF)
+        );
+        assert_eq!(
+            cfg_custom.annotation.palette[5],
+            Rgba::new(0x10, 0x10, 0x10, 0xFF)
+        );
+        assert_eq!(cfg_custom.annotation.palette[6], COLOR_PALETTE[6]);
+        assert_eq!(cfg_custom.annotation.palette[7], COLOR_PALETTE[7]);
     }
 }

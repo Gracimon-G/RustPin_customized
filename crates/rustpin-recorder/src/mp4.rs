@@ -333,9 +333,8 @@ impl Mp4Recorder {
 
     pub fn finish(mut self) -> io::Result<()> {
         if let Some(cap) = self.audio_capturer.take() {
-            // 先排空尾包再停采集线程
-            let remaining = cap.drain_pcm_bytes();
-            cap.stop();
+            // 停止采集线程并排空全部剩余混音尾包
+            let remaining = cap.stop_and_drain();
             if !remaining.is_empty() {
                 if let (Some(writer), Some(stream_idx)) = (&self.writer, self.audio_stream) {
                     let bytes_per_frame = (AUDIO_CHANNELS * (AUDIO_BITS_PER_SAMPLE / 8)) as i64;

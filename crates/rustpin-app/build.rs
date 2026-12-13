@@ -2,8 +2,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn main() {
-    #[cfg(target_os = "windows")]
-    {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
         let assets_dir = manifest_dir.join("../../assets");
         let manifest = assets_dir.join("app.manifest");
@@ -44,28 +43,34 @@ fn main() {
     }
 }
 
-#[cfg(target_os = "windows")]
 fn embed_icon_resource(rc_file: &Path) {
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     let res_file = out_dir.join("app.res");
 
-    let rc_exe = find_rc_exe().expect("无法找到 Windows SDK rc.exe，无法嵌入应用图标资源");
-    let status = Command::new(&rc_exe)
-        .arg("/nologo")
-        .arg("/fo")
-        .arg(&res_file)
-        .arg(rc_file)
+    let (rc_bin, is_llvm_rc) =
+        find_rc_tool().expect("无法找到 Windows SDK rc.exe 或 llvm-rc，无法嵌入应用图标资源");
+    let mut cmd = Command::new(&rc_bin);
+    if is_llvm_rc {
+        cmd.arg("/FO").arg(&res_file).arg(rc_file);
+    } else {
+        cmd.arg("/nologo").arg("/fo").arg(&res_file).arg(rc_file);
+    }
+    let status = cmd
         .status()
-        .unwrap_or_else(|err| panic!("执行 rc.exe 失败 ({}): {err}", rc_exe.display()));
+        .unwrap_or_else(|err| panic!("执行 {} 失败: {err}", rc_bin.display()));
 
-    assert!(status.success(), "rc.exe 编译 {} 失败", rc_file.display());
+    assert!(
+        status.success(),
+        "{} 编译 {} 失败",
+        rc_bin.display(),
+        rc_file.display()
+    );
     println!("cargo:rustc-link-arg={}", res_file.display());
 }
 
-#[cfg(target_os = "windows")]
-fn find_rc_exe() -> Option<PathBuf> {
+fn find_rc_tool() -> Option<(PathBuf, bool)> {
     if Command::new("rc.exe").arg("/?").output().is_ok() {
-        return Some(PathBuf::from("rc.exe"));
+        return Some((PathBuf::from("rc.exe"), false));
     }
 
     let arch = match std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
@@ -90,5 +95,13 @@ fn find_rc_exe() -> Option<PathBuf> {
         }
     }
     candidates.sort();
-    candidates.pop()
+    if let Some(rc_exe) = candidates.pop() {
+        return Some((rc_exe, false));
+    }
+
+    if Command::new("llvm-rc").arg("/?").output().is_ok() {
+        return Some((PathBuf::from("llvm-rc"), true));
+    }
+
+    None
 }

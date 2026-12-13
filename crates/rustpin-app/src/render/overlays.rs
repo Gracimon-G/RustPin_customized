@@ -5,8 +5,8 @@ use rustpin_core::{PhysicalPoint, PhysicalRect, Rgba};
 use crate::session::{CaptureSession, ResizeHandle};
 use crate::text::{measure_text_width, TextAlign, TextRun, TextStyle};
 use crate::theme::{
-    ACCENT, ACCENT_SOFT, CONTRAST_OUTLINE, GLASS_BG, GLASS_BORDER, GLASS_DIVIDER, TEXT_HINT,
-    TEXT_PRIMARY, TEXT_SECONDARY, TOOLBAR_ICON, WHITE,
+    self, CONTRAST_OUTLINE, GLASS_BG, GLASS_BORDER, GLASS_DIVIDER, PURE_WHITE, TEXT_PRIMARY,
+    TEXT_SECONDARY,
 };
 
 use super::surface::Surface;
@@ -189,13 +189,14 @@ pub(super) fn draw_region_frame(
         1,
         CONTRAST_OUTLINE,
     );
+    let th = theme::current();
     surface.stroke_rect(
         lx - border,
         ly - border,
         lw + border * 2,
         lh + border * 2,
         border,
-        ACCENT,
+        th.accent,
     );
 
     if with_handles {
@@ -205,8 +206,8 @@ pub(super) fn draw_region_frame(
             let hx = (hp.x - mb.x) as f32;
             let hy = (hp.y - mb.y) as f32;
             surface.fill_circle(hx, hy + scale, handle_r + 1.0, Rgba::new(0, 0, 0, 90));
-            surface.fill_circle(hx, hy, handle_r, WHITE);
-            surface.stroke_circle(hx, hy, handle_r, 1.5 * scale, ACCENT);
+            surface.fill_circle(hx, hy, handle_r, PURE_WHITE);
+            surface.stroke_circle(hx, hy, handle_r, 1.5 * scale, th.accent);
         }
     }
 
@@ -462,7 +463,7 @@ pub(super) fn draw_shortcut_guide_with_layout(
             text: key.into(),
             style: TextStyle::UiSemibold,
             align: TextAlign::Center,
-            color: TOOLBAR_ICON,
+            color: Rgba::new(0x1F, 0x23, 0x29, 0xFF),
         });
         texts.push(TextRun {
             x: desc_x,
@@ -518,6 +519,7 @@ pub(super) fn draw_magnifier(
 ) {
     const GRID: i32 = 11;
     const HALF_GRID: i32 = GRID / 2;
+    let th = theme::current();
 
     let pad = (10.0 * scale).round() as i32;
     let cell = (13.0 * scale).round() as i32;
@@ -556,21 +558,21 @@ pub(super) fn draw_magnifier(
     let center_y = loupe_y + HALF_GRID * cell;
     let mid_x = center_x + cell / 2;
     let mid_y = center_y + cell / 2;
-    surface.fill_rect(loupe_x, mid_y, center_x - loupe_x, 1, ACCENT_SOFT);
+    surface.fill_rect(loupe_x, mid_y, center_x - loupe_x, 1, th.accent_soft);
     surface.fill_rect(
         center_x + cell,
         mid_y,
         loupe_x + loupe_size - (center_x + cell),
         1,
-        ACCENT_SOFT,
+        th.accent_soft,
     );
-    surface.fill_rect(mid_x, loupe_y, 1, center_y - loupe_y, ACCENT_SOFT);
+    surface.fill_rect(mid_x, loupe_y, 1, center_y - loupe_y, th.accent_soft);
     surface.fill_rect(
         mid_x,
         center_y + cell,
         1,
         loupe_y + loupe_size - (center_y + cell),
-        ACCENT_SOFT,
+        th.accent_soft,
     );
 
     surface.stroke_rect(
@@ -579,7 +581,7 @@ pub(super) fn draw_magnifier(
         cell,
         cell,
         (1.5 * scale).round().max(1.0) as i32,
-        ACCENT,
+        th.accent,
     );
     surface.stroke_rect(loupe_x, loupe_y, loupe_size, loupe_size, 1, GLASS_BORDER);
     surface.stroke_rounded_rect(panel_rect, radius, 1.0, GLASS_BORDER);
@@ -636,7 +638,7 @@ pub(super) fn draw_magnifier(
         text: "Shift 切换 · C 取色 · Ctrl+S 保存".into(),
         style: TextStyle::UiCaption,
         align: TextAlign::Center,
-        color: TEXT_HINT,
+        color: Rgba::new(0x94, 0x9E, 0xB0, 0xFF),
     });
 }
 
@@ -805,8 +807,9 @@ pub(super) fn draw_pixel_ruler(
             y += 10;
         }
         // 高亮当前光标在标尺上的投影刻度
-        surface.fill_rect(cx - 1, 0, 3, strip, ACCENT);
-        surface.fill_rect(0, cy - 1, strip, 3, ACCENT);
+        let accent = theme::current().accent;
+        surface.fill_rect(cx - 1, 0, 3, strip, accent);
+        surface.fill_rect(0, cy - 1, strip, 3, accent);
     }
 }
 

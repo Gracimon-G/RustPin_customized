@@ -9,7 +9,7 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -28,11 +28,35 @@ use super::hud_state::InputHudShared;
 
 pub const WM_RECORD_FINISHED: u32 = WM_USER + 206;
 
+static FINALIZING_WORKERS: Mutex<Vec<JoinHandle<()>>> = Mutex::new(Vec::new());
+
+fn register_worker_handle(handle: JoinHandle<()>) {
+    let mut guard = FINALIZING_WORKERS.lock().unwrap_or_else(|e| e.into_inner());
+    guard.retain(|h| !h.is_finished());
+    guard.push(handle);
+}
+
+pub(super) fn wait_for_all_workers() {
+    loop {
+        let handles = {
+            let mut guard = FINALIZING_WORKERS.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        if handles.is_empty() {
+            break;
+        }
+        for handle in handles {
+            let _ = handle.join();
+        }
+    }
+}
+
 /// 录屏落盘完成后的主线程通知载荷（由 `WM_RECORD_FINISHED` 接收并释放）。
 pub struct RecordFinishNotice {
     pub title: String,
     pub subtitle: String,
     pub saved_path: Option<PathBuf>,
+    pub is_error: bool,
 }
 
 pub(super) struct WorkerParams {
@@ -122,19 +146,24 @@ impl RecorderWorker {
         self.paused.store(is_paused, Ordering::Release);
     }
 
-    /// 请求停止并在后台保存成品；立刻返回不阻塞 UI，保存完成后由 `WM_RECORD_FINISHED` 通知主线程。
+    /// 请求停止并在后台保存成品；立刻返回不阻塞 UI，保存完成后由 `WM_RECORD_FINISHED` 通知主线程，
+    /// 同时登记句柄以便应用退出前等待封装落盘完成。
     pub(super) fn stop_and_save(mut self) {
         self.save_on_stop.store(true, Ordering::Release);
         self.stop.store(true, Ordering::Release);
-        let _ = self.join.take();
+        if let Some(handle) = self.join.take() {
+            register_worker_handle(handle);
+        }
     }
 }
 
 impl Drop for RecorderWorker {
     fn drop(&mut self) {
-        // 默认（取消/Esc）不保存成品，直接通知后台线程退出并清理临时文件。
+        // 默认（取消/Esc）不保存成品，直接通知后台线程退出并登记句柄以防主进程过早结束。
         self.stop.store(true, Ordering::Release);
-        let _ = self.join.take();
+        if let Some(handle) = self.join.take() {
+            register_worker_handle(handle);
+        }
     }
 }
 
@@ -185,13 +214,14 @@ fn run_worker_loop(
                     title: "录屏初始化失败".into(),
                     subtitle: format!("{err}"),
                     saved_path: None,
+                    is_error: true,
                 },
             );
             return;
         }
     };
 
-    let mut encoder = match params.format {
+    let (mut encoder, effective_fps) = match params.format {
         RecordFormat::Mp4 => {
             let path = build_record_save_path(RecordFormat::Mp4);
             match Mp4Recorder::create(
@@ -201,7 +231,7 @@ fn run_worker_loop(
                 params.fps,
                 params.audio,
             ) {
-                Ok(recorder) => ActiveEncoder::Mp4 { recorder, path },
+                Ok(recorder) => (ActiveEncoder::Mp4 { recorder, path }, params.fps),
                 Err(err) => {
                     error!("MP4 recorder init failed, falling back to GIF: {err}");
                     let gif_fps = params.fps.min(24);
@@ -210,10 +240,17 @@ fn run_worker_loop(
                         delay_secs: params.delay_secs,
                         max_frames: (gif_fps as usize) * 60,
                     };
-                    ActiveEncoder::Gif {
-                        recorder: GifRecorder::new(params.rect.width, params.rect.height, config),
-                        path: build_record_save_path(RecordFormat::Gif),
-                    }
+                    (
+                        ActiveEncoder::Gif {
+                            recorder: GifRecorder::new(
+                                params.rect.width,
+                                params.rect.height,
+                                config,
+                            ),
+                            path: build_record_save_path(RecordFormat::Gif),
+                        },
+                        gif_fps,
+                    )
                 }
             }
         }
@@ -223,14 +260,17 @@ fn run_worker_loop(
                 delay_secs: params.delay_secs,
                 max_frames: (params.fps as usize) * 60,
             };
-            ActiveEncoder::Gif {
-                recorder: GifRecorder::new(params.rect.width, params.rect.height, config),
-                path: build_record_save_path(RecordFormat::Gif),
-            }
+            (
+                ActiveEncoder::Gif {
+                    recorder: GifRecorder::new(params.rect.width, params.rect.height, config),
+                    path: build_record_save_path(RecordFormat::Gif),
+                },
+                params.fps,
+            )
         }
     };
 
-    let frame_interval = Duration::from_secs_f64(1.0 / params.fps.clamp(5, 60) as f64);
+    let frame_interval = Duration::from_secs_f64(1.0 / effective_fps.clamp(5, 60) as f64);
     let mut frame = CapturedFrame {
         bounds: params.rect,
         bgra: vec![0u8; (params.rect.width as usize) * (params.rect.height as usize) * 4],
@@ -267,7 +307,7 @@ fn run_worker_loop(
             let captured_at = Instant::now();
             let delay_ms = last_frame_at
                 .map(|t| captured_at.saturating_duration_since(t).as_millis() as u32)
-                .unwrap_or((1000 / params.fps.max(1)).max(16));
+                .unwrap_or((1000 / effective_fps.max(1)).max(16));
             last_frame_at = Some(captured_at);
 
             if params.burn_hud && params.hud.is_enabled() {
@@ -319,6 +359,7 @@ fn finalize_encoder(encoder: ActiveEncoder, should_save: bool, controller_hwnd: 
                             title: format!("MP4 录屏已保存{audio_hint}"),
                             subtitle: format!("共 {frames} 帧 · 点击查看 {file_name}"),
                             saved_path: Some(path),
+                            is_error: false,
                         },
                     );
                 }
@@ -330,6 +371,7 @@ fn finalize_encoder(encoder: ActiveEncoder, should_save: bool, controller_hwnd: 
                             title: "MP4 录屏保存失败".into(),
                             subtitle: format!("{err}"),
                             saved_path: None,
+                            is_error: true,
                         },
                     );
                 }
@@ -348,6 +390,7 @@ fn finalize_encoder(encoder: ActiveEncoder, should_save: bool, controller_hwnd: 
                         title: "GIF 录屏已保存".into(),
                         subtitle: format!("共 {frames} 帧 · 点击查看 {file_name}"),
                         saved_path: Some(path),
+                        is_error: false,
                     },
                 );
             }
@@ -359,6 +402,7 @@ fn finalize_encoder(encoder: ActiveEncoder, should_save: bool, controller_hwnd: 
                         title: "GIF 录屏保存失败".into(),
                         subtitle: format!("{err}"),
                         saved_path: None,
+                        is_error: true,
                     },
                 );
             }
@@ -372,11 +416,15 @@ fn post_notice(controller_hwnd: isize, notice: RecordFinishNotice) {
     }
     let payload = Box::into_raw(Box::new(notice));
     unsafe {
-        let _ = PostMessageW(
+        if PostMessageW(
             HWND(controller_hwnd as *mut _),
             WM_RECORD_FINISHED,
             WPARAM(0),
             LPARAM(payload as isize),
-        );
+        )
+        .is_err()
+        {
+            drop(Box::from_raw(payload));
+        }
     }
 }

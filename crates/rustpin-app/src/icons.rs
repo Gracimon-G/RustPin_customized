@@ -764,7 +764,7 @@ pub(crate) fn draw_mode_brush_icon(
     });
 }
 
-/// 统一勾选图标（复选框内使用）。
+/// 统一勾选图标（复选框与成功提示使用）。
 pub(crate) fn draw_checkmark_icon(
     surface: &mut Surface<'_>,
     cx: f32,
@@ -776,6 +776,22 @@ pub(crate) fn draw_checkmark_icon(
     rasterize_sdf(surface, cx, cy, box_px, color, |p| {
         let d1 = sd_segment(p, Vec2::new(5.5, 12.4), Vec2::new(10.0, 16.8));
         let d2 = sd_segment(p, Vec2::new(10.0, 16.8), Vec2::new(18.6, 7.6));
+        d1.min(d2) - hs
+    });
+}
+
+/// 统一错误叉号图标（失败提示浮窗使用）。
+pub(crate) fn draw_error_icon(
+    surface: &mut Surface<'_>,
+    cx: f32,
+    cy: f32,
+    box_px: f32,
+    color: Rgba,
+) {
+    let hs = stroke_half(box_px, 2.3);
+    rasterize_sdf(surface, cx, cy, box_px, color, |p| {
+        let d1 = sd_segment(p, Vec2::new(7.0, 7.0), Vec2::new(17.0, 17.0));
+        let d2 = sd_segment(p, Vec2::new(17.0, 7.0), Vec2::new(7.0, 17.0));
         d1.min(d2) - hs
     });
 }
@@ -1155,15 +1171,16 @@ pub(crate) fn fill_triangle_aa(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::theme::{ACCENT, DANGER, TOOLBAR_HOVER, TOOLBAR_ICON, WHITE};
+    use crate::theme::{self, PURE_WHITE};
 
     #[test]
     fn all_toolbar_icons_render_visible_pixels_and_centered_balance() {
+        let th = theme::current();
         for &action in &ToolbarAction::ALL {
             let mut buf = vec![0u8; 48 * 48 * 4];
             let mut surface = Surface::new(48, 48, &mut buf);
-            surface.fill_rect(0, 0, 48, 48, WHITE);
-            draw_toolbar_icon(&mut surface, action, 24.0, 24.0, 1.24, TOOLBAR_ICON);
+            surface.fill_rect(0, 0, 48, 48, PURE_WHITE);
+            draw_toolbar_icon(&mut surface, action, 24.0, 24.0, 1.24, th.toolbar_icon);
 
             let mut count = 0usize;
             let mut min_x = 48usize;
@@ -1194,123 +1211,159 @@ mod tests {
 
     #[test]
     fn copy_icon_stays_transparent_on_hover_background() {
+        let th = theme::current();
         let mut buf = vec![0u8; 48 * 48 * 4];
         let mut surface = Surface::new(48, 48, &mut buf);
-        surface.fill_rect(0, 0, 48, 48, TOOLBAR_HOVER);
+        surface.fill_rect(0, 0, 48, 48, th.toolbar_hover);
         draw_toolbar_icon(
             &mut surface,
             ToolbarAction::Copy,
             24.0,
             24.0,
             1.24,
-            TOOLBAR_ICON,
+            th.toolbar_icon,
         );
-        // 前卡片内部中心 (26, 26) 必须保持 TOOLBAR_HOVER，而不能被硬编码白底污染。
+        // 前卡片内部中心 (26, 26) 必须保持 toolbar_hover，而不能被硬编码白底污染。
         let idx = (26 * 48 + 26) * 4;
         assert_eq!(
             [buf[idx + 2], buf[idx + 1], buf[idx]],
-            [TOOLBAR_HOVER.r, TOOLBAR_HOVER.g, TOOLBAR_HOVER.b]
+            [th.toolbar_hover.r, th.toolbar_hover.g, th.toolbar_hover.b]
         );
     }
 
     #[test]
     fn secondary_and_settings_icons_render_cleanly() {
-        type IconDrawFn = fn(&mut Surface<'_>);
+        let th = theme::current();
         let mut buf = vec![0u8; 48 * 48 * 4];
-        let draw_fns: &[(&str, IconDrawFn)] = &[
-            ("eye_open", |s| {
-                draw_eye_icon(s, 24.0, 24.0, 1.5, true, ACCENT)
-            }),
-            ("eye_closed", |s| {
-                draw_eye_icon(s, 24.0, 24.0, 1.5, false, TOOLBAR_ICON)
-            }),
-            ("settings_annotation", |s| {
-                draw_settings_icon(
-                    s,
-                    SettingsIconKind::Annotation,
-                    24.0,
-                    24.0,
-                    1.5,
-                    TOOLBAR_ICON,
-                )
-            }),
-            ("polyline", |s| {
-                draw_toolbar_icon(
-                    s,
-                    ToolbarAction::Tool(ToolKind::Polyline),
-                    24.0,
-                    24.0,
-                    1.24,
-                    TOOLBAR_ICON,
-                )
-            }),
-            ("watermark", |s| {
-                draw_toolbar_icon(
-                    s,
-                    ToolbarAction::Tool(ToolKind::Watermark),
-                    24.0,
-                    24.0,
-                    1.24,
-                    TOOLBAR_ICON,
-                )
-            }),
-            ("opacity", |s| {
-                draw_opacity_icon(s, 24.0, 24.0, 1.5, TOOLBAR_ICON)
-            }),
-            ("spacing", |s| {
-                draw_spacing_icon(s, 24.0, 24.0, 1.5, TOOLBAR_ICON)
-            }),
-            ("shape_rect", |s| {
-                draw_shape_rect_icon(s, 24.0, 24.0, 1.5, TOOLBAR_ICON)
-            }),
-            ("shape_ellipse", |s| {
-                draw_shape_ellipse_icon(s, 24.0, 24.0, 1.5, TOOLBAR_ICON)
-            }),
-            ("corner_radius", |s| {
-                draw_corner_radius_icon(s, 24.0, 24.0, 1.5, TOOLBAR_ICON)
-            }),
-            ("thickness", |s| {
-                draw_thickness_icon(s, 24.0, 24.0, 1.5, TOOLBAR_ICON)
-            }),
-            ("text_bold", |s| {
-                draw_text_bold_icon(s, 24.0, 24.0, 1.5, TOOLBAR_ICON)
-            }),
-            ("text_italic", |s| {
-                draw_text_italic_icon(s, 24.0, 24.0, 1.5, TOOLBAR_ICON)
-            }),
-            ("text_outline", |s| {
-                draw_text_outline_icon(s, 24.0, 24.0, 1.5, ACCENT)
-            }),
-            ("mode_rect", |s| {
-                draw_mode_rect_icon(s, 24.0, 24.0, 1.5, TOOLBAR_ICON)
-            }),
-            ("mode_brush", |s| {
-                draw_mode_brush_icon(s, 24.0, 24.0, 1.5, ACCENT)
-            }),
-            ("vertical_resize", |s| {
-                draw_vertical_resize_icon(s, 24.0, 24.0, 1.5, TOOLBAR_ICON)
-            }),
-            ("horizontal_resize", |s| {
-                draw_horizontal_resize_icon(s, 24.0, 24.0, 1.5, TOOLBAR_ICON)
-            }),
-            ("autoscroll_v", |s| {
-                draw_autoscroll_icon(s, 24.0, 24.0, 1.24, false, None, TOOLBAR_ICON)
-            }),
-            ("autoscroll_h", |s| {
-                draw_autoscroll_icon(s, 24.0, 24.0, 1.24, true, Some(0.25), ACCENT)
-            }),
-            ("audio_on", |s| {
-                draw_audio_icon(s, 24.0, 24.0, 1.24, true, ACCENT)
-            }),
-            ("audio_off", |s| {
-                draw_audio_icon(s, 24.0, 24.0, 1.24, false, TOOLBAR_ICON)
-            }),
-            ("record_toggle", |s| {
-                draw_record_toggle_icon(s, 24.0, 24.0, 1.24, false, DANGER)
-            }),
-            ("pause_toggle", |s| {
-                draw_pause_toggle_icon(s, 24.0, 24.0, 1.24, true, ACCENT)
-            }),
+        type IconDrawCase<'a> = (&'a str, Box<dyn Fn(&mut Surface<'_>) + 'a>);
+        let draw_fns: &[IconDrawCase<'_>] = &[
+            (
+                "eye_open",
+                Box::new(|s| draw_eye_icon(s, 24.0, 24.0, 1.5, true, th.accent)),
+            ),
+            (
+                "eye_closed",
+                Box::new(|s| draw_eye_icon(s, 24.0, 24.0, 1.5, false, th.toolbar_icon)),
+            ),
+            (
+                "settings_annotation",
+                Box::new(|s| {
+                    draw_settings_icon(
+                        s,
+                        SettingsIconKind::Annotation,
+                        24.0,
+                        24.0,
+                        1.5,
+                        th.toolbar_icon,
+                    )
+                }),
+            ),
+            (
+                "polyline",
+                Box::new(|s| {
+                    draw_toolbar_icon(
+                        s,
+                        ToolbarAction::Tool(ToolKind::Polyline),
+                        24.0,
+                        24.0,
+                        1.24,
+                        th.toolbar_icon,
+                    )
+                }),
+            ),
+            (
+                "watermark",
+                Box::new(|s| {
+                    draw_toolbar_icon(
+                        s,
+                        ToolbarAction::Tool(ToolKind::Watermark),
+                        24.0,
+                        24.0,
+                        1.24,
+                        th.toolbar_icon,
+                    )
+                }),
+            ),
+            (
+                "opacity",
+                Box::new(|s| draw_opacity_icon(s, 24.0, 24.0, 1.5, th.toolbar_icon)),
+            ),
+            (
+                "spacing",
+                Box::new(|s| draw_spacing_icon(s, 24.0, 24.0, 1.5, th.toolbar_icon)),
+            ),
+            (
+                "shape_rect",
+                Box::new(|s| draw_shape_rect_icon(s, 24.0, 24.0, 1.5, th.toolbar_icon)),
+            ),
+            (
+                "shape_ellipse",
+                Box::new(|s| draw_shape_ellipse_icon(s, 24.0, 24.0, 1.5, th.toolbar_icon)),
+            ),
+            (
+                "corner_radius",
+                Box::new(|s| draw_corner_radius_icon(s, 24.0, 24.0, 1.5, th.toolbar_icon)),
+            ),
+            (
+                "thickness",
+                Box::new(|s| draw_thickness_icon(s, 24.0, 24.0, 1.5, th.toolbar_icon)),
+            ),
+            (
+                "text_bold",
+                Box::new(|s| draw_text_bold_icon(s, 24.0, 24.0, 1.5, th.toolbar_icon)),
+            ),
+            (
+                "text_italic",
+                Box::new(|s| draw_text_italic_icon(s, 24.0, 24.0, 1.5, th.toolbar_icon)),
+            ),
+            (
+                "text_outline",
+                Box::new(|s| draw_text_outline_icon(s, 24.0, 24.0, 1.5, th.accent)),
+            ),
+            (
+                "mode_rect",
+                Box::new(|s| draw_mode_rect_icon(s, 24.0, 24.0, 1.5, th.toolbar_icon)),
+            ),
+            (
+                "mode_brush",
+                Box::new(|s| draw_mode_brush_icon(s, 24.0, 24.0, 1.5, th.accent)),
+            ),
+            (
+                "vertical_resize",
+                Box::new(|s| draw_vertical_resize_icon(s, 24.0, 24.0, 1.5, th.toolbar_icon)),
+            ),
+            (
+                "horizontal_resize",
+                Box::new(|s| draw_horizontal_resize_icon(s, 24.0, 24.0, 1.5, th.toolbar_icon)),
+            ),
+            (
+                "autoscroll_v",
+                Box::new(|s| {
+                    draw_autoscroll_icon(s, 24.0, 24.0, 1.24, false, None, th.toolbar_icon)
+                }),
+            ),
+            (
+                "autoscroll_h",
+                Box::new(|s| {
+                    draw_autoscroll_icon(s, 24.0, 24.0, 1.24, true, Some(0.25), th.accent)
+                }),
+            ),
+            (
+                "audio_on",
+                Box::new(|s| draw_audio_icon(s, 24.0, 24.0, 1.24, true, th.accent)),
+            ),
+            (
+                "audio_off",
+                Box::new(|s| draw_audio_icon(s, 24.0, 24.0, 1.24, false, th.toolbar_icon)),
+            ),
+            (
+                "record_toggle",
+                Box::new(|s| draw_record_toggle_icon(s, 24.0, 24.0, 1.24, false, th.danger)),
+            ),
+            (
+                "pause_toggle",
+                Box::new(|s| draw_pause_toggle_icon(s, 24.0, 24.0, 1.24, true, th.accent)),
+            ),
         ];
 
         for (name, draw_fn) in draw_fns {

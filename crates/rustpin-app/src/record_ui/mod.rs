@@ -40,7 +40,7 @@ use crate::floating_ui::{
     FloatingTooltip, GlobalEscGuard, HollowFrameWindow, PopoverPlacement, WM_MOUSELEAVE,
 };
 use crate::text::FontSet;
-use crate::theme::{ACCENT, DANGER};
+use crate::theme;
 
 use self::hud_render::{HudGlyphCache, InputHudOverlay};
 use self::hud_state::{InputHudShared, LowLevelInputHook};
@@ -66,6 +66,23 @@ static CONTROLLER_HWND: AtomicIsize = AtomicIsize::new(0);
 /// 绑定主控制器窗口句柄，供后台录屏保存完成后通过 `WM_RECORD_FINISHED` 推送非阻塞通知。
 pub fn set_controller_hwnd(hwnd: HWND) {
     CONTROLLER_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
+}
+
+/// 应用退出前结束活动录屏会话并等待所有后台封装线程完成写盘。
+pub fn shutdown_and_wait() {
+    let mut stopping_worker: Option<RecorderWorker> = None;
+    ACTIVE_RECORD.with(|slot| {
+        if let Some(state) = slot.borrow_mut().as_mut() {
+            if matches!(state.phase, RecordPhase::Recording | RecordPhase::Paused) {
+                stopping_worker = state.worker.take();
+            }
+        }
+    });
+    close_active_record();
+    if let Some(worker) = stopping_worker {
+        worker.stop_and_save();
+    }
+    worker::wait_for_all_workers();
 }
 
 struct RecordSessionState {
@@ -138,7 +155,7 @@ pub fn is_active() -> bool {
 pub fn spawn_record_session(rect: PhysicalRect) -> Result<(), PlatformError> {
     close_active_record();
 
-    let frame = HollowFrameWindow::new(rect, ACCENT)?;
+    let frame = HollowFrameWindow::new(rect, theme::current().accent)?;
     let scale = window_scale_factor(frame.hwnd());
     let layout = RecordBarLayout::compute(scale);
     let (bar_x, bar_y) = compute_floating_bar_pos(rect, layout.width, layout.m.bar_h, scale);
@@ -378,7 +395,7 @@ fn begin_recording_now(state: &mut RecordSessionState) {
     state.worker = Some(worker);
     state.phase = RecordPhase::Recording;
     state.elapsed_secs = 0;
-    state.frame.set_color(DANGER);
+    state.frame.set_color(theme::current().danger);
     unsafe {
         SetTimer(state.bar_hwnd, TIMER_TICK, 1000, None);
         let _ = InvalidateRect(state.bar_hwnd, None, false);
@@ -703,7 +720,7 @@ fn handle_bar_click(hwnd: HWND, pt: rustpin_core::PhysicalPoint) {
                             if let Some(w) = &state.worker {
                                 w.set_paused(true);
                             }
-                            state.frame.set_color(ACCENT);
+                            state.frame.set_color(theme::current().accent);
                             unsafe {
                                 let _ = InvalidateRect(state.bar_hwnd, None, false);
                             }
@@ -713,7 +730,7 @@ fn handle_bar_click(hwnd: HWND, pt: rustpin_core::PhysicalPoint) {
                             if let Some(w) = &state.worker {
                                 w.set_paused(false);
                             }
-                            state.frame.set_color(DANGER);
+                            state.frame.set_color(theme::current().danger);
                             unsafe {
                                 let _ = InvalidateRect(state.bar_hwnd, None, false);
                             }

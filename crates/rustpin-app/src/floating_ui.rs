@@ -14,9 +14,10 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, CreatePen, CreateRoundRectRgn,
     CreateSolidBrush, DeleteDC, DeleteObject, EndPaint, FillRect, GetDC, GetDeviceCaps,
-    GetStockObject, InvalidateRect, Rectangle, ReleaseDC, SelectObject, SetWindowRgn, AC_SRC_ALPHA,
-    AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HDC,
-    LOGPIXELSX, NULL_BRUSH, PAINTSTRUCT, PS_SOLID, SRCCOPY,
+    GetMonitorInfoW, GetStockObject, InvalidateRect, MonitorFromRect, MonitorFromWindow, Rectangle,
+    ReleaseDC, SelectObject, SetBkColor, SetTextColor, SetWindowRgn, AC_SRC_ALPHA, AC_SRC_OVER,
+    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HBRUSH, HDC, LOGPIXELSX,
+    MONITORINFO, MONITOR_DEFAULTTONEAREST, NULL_BRUSH, PAINTSTRUCT, PS_SOLID, SRCCOPY,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -37,18 +38,99 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::icons::draw_checkmark_icon;
 use crate::render::{draw_chevron, draw_toolbar_grip, Surface};
 use crate::text::{measure_text_width, FontSet, TextAlign, TextRun, TextStyle};
-use crate::theme::{
-    PanelTheme, ToolbarTheme, ACCENT, ACCENT_HOVER, CONTROL_BORDER, DANGER_BTN_BG,
-    DANGER_BTN_HOVER, TEXT_HINT, TOOLBAR_ACTIVE, TOOLBAR_BG, TOOLBAR_BORDER, TOOLBAR_HOVER,
-    TOOLBAR_ICON, TOOLBAR_ICON_DISABLED, TOOLTIP_KEY_BG, WHITE,
-};
+use crate::theme::{self, PanelTheme, ToolbarTheme, PURE_WHITE};
+
+thread_local! {
+    static EDIT_SURFACE_BRUSH: RefCell<(u32, isize)> = const { RefCell::new((0xFFFF_FFFF, 0)) };
+}
+
+/// 为 Win32 `EDIT` / 只读控件设置与当前 UI 主题表面色一致的背景画刷和前景色。
+pub(crate) fn apply_edit_surface_colors(hdc: HDC) -> isize {
+    let th = theme::current();
+    let bg = th.surface_colorref();
+    let fg = th.text_colorref();
+    unsafe {
+        SetBkColor(hdc, COLORREF(bg));
+        SetTextColor(hdc, COLORREF(fg));
+    }
+    EDIT_SURFACE_BRUSH.with(|slot| {
+        let mut st = slot.borrow_mut();
+        if st.0 != bg || st.1 == 0 {
+            if st.1 != 0 {
+                unsafe {
+                    let _ = DeleteObject(HBRUSH(st.1 as *mut _));
+                }
+            }
+            let brush = unsafe { CreateSolidBrush(COLORREF(bg)) };
+            st.0 = bg;
+            st.1 = brush.0 as isize;
+        }
+        st.1
+    })
+}
 
 pub(crate) const WM_MOUSELEAVE: u32 = 0x02A3;
 const COLOR_KEY_MAGENTA: u32 = 0x00FF_00FF;
 const HOLLOW_FRAME_CLASS: windows::core::PCWSTR = w!("RustPin.HollowFrameWindow");
 const FLOATING_TOOLTIP_CLASS: windows::core::PCWSTR = w!("RustPin.FloatingTooltipWindow");
 
-/// 统一绘制白底圆角工具栏底板与左侧 6 点抓手。
+/// 获取与给定物理矩形相交面积最大的显示器工作区（退回至主屏范围）。
+pub(crate) fn monitor_work_area_for_rect(rect: PhysicalRect) -> PhysicalRect {
+    let rc = RECT {
+        left: rect.x,
+        top: rect.y,
+        right: rect.right(),
+        bottom: rect.bottom(),
+    };
+    let mut mi = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe {
+        let hmon = MonitorFromRect(&rc, MONITOR_DEFAULTTONEAREST);
+        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            let work = PhysicalRect::from_ltrb(
+                mi.rcWork.left,
+                mi.rcWork.top,
+                mi.rcWork.right,
+                mi.rcWork.bottom,
+            );
+            if !work.is_empty() {
+                return work;
+            }
+        }
+        let w = GetSystemMetrics(SM_CXSCREEN).max(1) as u32;
+        let h = GetSystemMetrics(SM_CYSCREEN).max(1) as u32;
+        PhysicalRect::new(0, 0, w, h)
+    }
+}
+
+/// 获取指定窗口所在显示器的工作区（退回至主屏范围）。
+pub(crate) fn monitor_work_area_for_hwnd(hwnd: HWND) -> PhysicalRect {
+    let mut mi = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe {
+        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            let work = PhysicalRect::from_ltrb(
+                mi.rcWork.left,
+                mi.rcWork.top,
+                mi.rcWork.right,
+                mi.rcWork.bottom,
+            );
+            if !work.is_empty() {
+                return work;
+            }
+        }
+        let w = GetSystemMetrics(SM_CXSCREEN).max(1) as u32;
+        let h = GetSystemMetrics(SM_CYSCREEN).max(1) as u32;
+        PhysicalRect::new(0, 0, w, h)
+    }
+}
+
+/// 统一绘制圆角工具栏底板与左侧 6 点抓手。
 pub(crate) fn draw_toolbar_shell(
     surface: &mut Surface<'_>,
     width: i32,
@@ -56,10 +138,11 @@ pub(crate) fn draw_toolbar_shell(
     grip_rect: PhysicalRect,
     t: ToolbarTheme,
 ) {
+    let th = theme::current();
     let full = PhysicalRect::new(0, 0, width as u32, height as u32);
-    surface.fill_rect(0, 0, width, height, WHITE);
-    surface.fill_rounded_rect(full, t.bar_radius, TOOLBAR_BG);
-    surface.stroke_rounded_rect(full, t.bar_radius, t.border_width, TOOLBAR_BORDER);
+    surface.fill_rect(0, 0, width, height, th.surface);
+    surface.fill_rounded_rect(full, t.bar_radius, th.toolbar_bg);
+    surface.stroke_rounded_rect(full, t.bar_radius, t.border_width, th.border);
 
     let grip_cx = grip_rect.x as f32 + grip_rect.width as f32 * 0.5;
     let cy = height as f32 * 0.5;
@@ -75,32 +158,35 @@ pub(crate) fn draw_toolbar_button_bg(
     disabled: bool,
     t: ToolbarTheme,
 ) {
+    let th = theme::current();
     if active {
-        surface.fill_rounded_rect(rect, t.btn_radius, TOOLBAR_ACTIVE);
+        surface.fill_rounded_rect(rect, t.btn_radius, th.toolbar_active);
     } else if hovered && !disabled {
-        surface.fill_rounded_rect(rect, t.btn_radius, TOOLBAR_HOVER);
+        surface.fill_rounded_rect(rect, t.btn_radius, th.toolbar_hover);
     }
 }
 
 /// 统一计算工具栏按钮图标前景色。
 pub(crate) fn toolbar_icon_color(active: bool, disabled: bool) -> Rgba {
+    let th = theme::current();
     if active {
-        ACCENT
+        th.accent
     } else if disabled {
-        TOOLBAR_ICON_DISABLED
+        th.toolbar_icon_disabled
     } else {
-        TOOLBAR_ICON
+        th.toolbar_icon
     }
 }
 
 /// 统一绘制工具栏竖向分组分隔线。
 pub(crate) fn draw_toolbar_divider(surface: &mut Surface<'_>, x: i32, bar_h: i32, scale: f32) {
+    let th = theme::current();
     let div_y = (9.0 * scale).round() as i32;
     let div_h = (bar_h - (18.0 * scale).round() as i32).max(4);
-    surface.fill_rect(x, div_y, 1, div_h, TOOLBAR_BORDER);
+    surface.fill_rect(x, div_y, 1, div_h, th.border);
 }
 
-/// 使用 DirectWrite 精确测量白底圆角按键提示气泡的物理像素尺寸。
+/// 使用 DirectWrite 精确测量圆角按键提示气泡的物理像素尺寸。
 pub(crate) fn measure_tooltip(label: &str, keys: &[&str], scale: f32) -> (i32, i32, i32, [i32; 3]) {
     let t = ToolbarTheme::for_scale(scale);
     let pad_x = t.tooltip_pad_x;
@@ -122,7 +208,7 @@ pub(crate) fn measure_tooltip(label: &str, keys: &[&str], scale: f32) -> (i32, i
     (tip_w, tip_h, label_w, key_widths)
 }
 
-/// 在给定 `Surface` 上绘制统一风格的白底黑字 + 灰底按键胶囊提示气泡。
+/// 在给定 `Surface` 上绘制统一风格的圆角按键提示气泡。
 pub(crate) fn draw_tooltip_card(
     surface: &mut Surface<'_>,
     tip_rect: PhysicalRect,
@@ -133,6 +219,7 @@ pub(crate) fn draw_tooltip_card(
     texts: &mut Vec<TextRun>,
 ) {
     let t = ToolbarTheme::for_scale(scale);
+    let th = theme::current();
     let (_, _, label_w, key_widths) = measure_tooltip(label, keys, scale);
     let pad_x = t.tooltip_pad_x;
     let gap = (5.0 * t.scale).round() as i32;
@@ -142,8 +229,8 @@ pub(crate) fn draw_tooltip_card(
     if with_shadow {
         surface.draw_soft_shadow(tip_rect, tip_radius, (2.5 * t.scale).round() as i32);
     }
-    surface.fill_rounded_rect(tip_rect, tip_radius, TOOLBAR_BG);
-    surface.stroke_rounded_rect(tip_rect, tip_radius, t.border_width, TOOLBAR_BORDER);
+    surface.fill_rounded_rect(tip_rect, tip_radius, th.toolbar_bg);
+    surface.stroke_rounded_rect(tip_rect, tip_radius, t.border_width, th.border);
 
     let mut cx = tip_rect.x + pad_x;
     texts.push(TextRun {
@@ -154,7 +241,7 @@ pub(crate) fn draw_tooltip_card(
         text: label.into(),
         style: TextStyle::UiRegular,
         align: TextAlign::Center,
-        color: TOOLBAR_ICON,
+        color: th.toolbar_icon,
     });
     cx += label_w;
 
@@ -163,7 +250,7 @@ pub(crate) fn draw_tooltip_card(
         cx += gap;
         let kw = key_widths[i];
         let krc = PhysicalRect::new(cx, key_y, kw as u32, key_h as u32);
-        surface.fill_rounded_rect(krc, t.tooltip_key_radius, TOOLTIP_KEY_BG);
+        surface.fill_rounded_rect(krc, t.tooltip_key_radius, th.tooltip_key_bg);
         texts.push(TextRun {
             x: krc.x,
             y: krc.y,
@@ -172,29 +259,31 @@ pub(crate) fn draw_tooltip_card(
             text: (*key).into(),
             style: TextStyle::UiCaption,
             align: TextAlign::Center,
-            color: TOOLBAR_ICON,
+            color: th.toolbar_icon,
         });
         cx += kw;
     }
 }
 
-/// 根据目标选区计算悬浮栏的屏幕坐标（默认贴选区右下下方，触底时自动上翻）。
+/// 根据目标选区计算悬浮栏的屏幕坐标（在所属显示器工作区内定位，触底时自动上翻）。
 pub(crate) fn compute_floating_bar_pos(
     anchor: PhysicalRect,
     bar_w: i32,
     bar_h: i32,
     scale: f32,
 ) -> (i32, i32) {
-    let screen_w = unsafe { GetSystemMetrics(SM_CXSCREEN) };
-    let screen_h = unsafe { GetSystemMetrics(SM_CYSCREEN) };
+    let work = monitor_work_area_for_rect(anchor);
+    let min_x = work.x + 8;
+    let min_y = work.y + 8;
+    let max_x = (work.right() - bar_w - 8).max(min_x);
     let margin = (10.0 * scale).round() as i32;
-    let bar_x = (anchor.right() - bar_w).clamp(8, (screen_w - bar_w - 8).max(8));
-    let bar_y = if anchor.bottom() + margin + bar_h + 8 <= screen_h {
+    let bar_x = (anchor.right() - bar_w).clamp(min_x, max_x);
+    let bar_y = if anchor.bottom() + margin + bar_h + 8 <= work.bottom() {
         anchor.bottom() + margin
-    } else if anchor.y - margin - bar_h >= 8 {
+    } else if anchor.y - margin - bar_h >= min_y {
         anchor.y - margin - bar_h
     } else {
-        (anchor.bottom() - margin - bar_h).max(8)
+        (anchor.bottom() - margin - bar_h).max(min_y)
     };
     (bar_x, bar_y)
 }
@@ -299,13 +388,14 @@ pub(crate) fn apply_window_app_icon(hwnd: HWND) {
     }
 }
 
-/// 绘制统一风格的面板白色圆角卡片容器。
+/// 绘制统一风格的面板圆角卡片容器。
 pub(crate) fn draw_panel_card(surface: &mut Surface<'_>, rect: PhysicalRect, pt: PanelTheme) {
-    surface.fill_rounded_rect(rect, pt.card_radius, WHITE);
-    surface.stroke_rounded_rect(rect, pt.card_radius, 1.0, TOOLBAR_BORDER);
+    let th = theme::current();
+    surface.fill_rounded_rect(rect, pt.card_radius, th.surface);
+    surface.stroke_rounded_rect(rect, pt.card_radius, 1.0, th.border);
 }
 
-/// 绘制现代化蓝色圆角复选框（选中时填充强调蓝并绘制抗锯齿白色对勾）。
+/// 绘制现代化主题色圆角复选框（选中时填充强调色并绘制高对比抗锯齿对勾）。
 pub(crate) fn draw_modern_checkbox(
     surface: &mut Surface<'_>,
     x: i32,
@@ -314,21 +404,26 @@ pub(crate) fn draw_modern_checkbox(
     hovered: bool,
     pt: PanelTheme,
 ) {
+    let th = theme::current();
     let sz = pt.checkbox_sz;
     let r = PhysicalRect::new(x, cy - sz / 2, sz as u32, sz as u32);
     let radius = 4.5 * pt.scale;
     if checked {
-        surface.fill_rounded_rect(r, radius, if hovered { ACCENT_HOVER } else { ACCENT });
+        surface.fill_rounded_rect(r, radius, if hovered { th.accent_hover } else { th.accent });
         let cx = r.x as f32 + sz as f32 * 0.5;
         let cyf = r.y as f32 + sz as f32 * 0.5;
-        draw_checkmark_icon(surface, cx, cyf, sz as f32 * 0.85, WHITE);
+        draw_checkmark_icon(surface, cx, cyf, sz as f32 * 0.85, th.on_accent);
     } else {
-        surface.fill_rounded_rect(r, radius, WHITE);
+        surface.fill_rounded_rect(r, radius, th.surface);
         surface.stroke_rounded_rect(
             r,
             radius,
             (1.2 * pt.scale).max(1.0),
-            if hovered { ACCENT } else { CONTROL_BORDER },
+            if hovered {
+                th.accent
+            } else {
+                th.control_border
+            },
         );
     }
 }
@@ -343,11 +438,12 @@ pub(crate) fn draw_modern_dropdown(
     pt: PanelTheme,
     texts: &mut Vec<TextRun>,
 ) {
-    surface.fill_rounded_rect(rect, pt.ctrl_radius, WHITE);
+    let th = theme::current();
+    surface.fill_rounded_rect(rect, pt.ctrl_radius, th.surface);
     let border = if open || hovered {
-        ACCENT
+        th.accent
     } else {
-        CONTROL_BORDER
+        th.control_border
     };
     surface.stroke_rounded_rect(rect, pt.ctrl_radius, if open { 1.4 } else { 1.0 }, border);
     let pad = (12.0 * pt.scale).round() as i32;
@@ -359,7 +455,7 @@ pub(crate) fn draw_modern_dropdown(
         text: label.into(),
         style: TextStyle::UiBody,
         align: TextAlign::LeftEllipsis,
-        color: TOOLBAR_ICON,
+        color: th.toolbar_icon,
     });
     draw_chevron(
         surface,
@@ -384,7 +480,7 @@ pub(crate) struct ButtonStyle {
     pub disabled: bool,
 }
 
-/// 绘制现代化圆角按钮（主强调蓝 / 次级白底 / 危险珊瑚红）。
+/// 绘制现代化圆角按钮（主强调色 / 次级表面底 / 危险珊瑚红）。
 pub(crate) fn draw_modern_button(
     surface: &mut Surface<'_>,
     rect: PhysicalRect,
@@ -393,32 +489,33 @@ pub(crate) fn draw_modern_button(
     pt: PanelTheme,
     texts: &mut Vec<TextRun>,
 ) {
+    let th = theme::current();
     let (bg, border, fg) = match style.variant {
         ButtonVariant::Primary => {
             if style.disabled {
-                (TOOLBAR_HOVER, None, TOOLBAR_ICON_DISABLED)
+                (th.toolbar_hover, None, th.toolbar_icon_disabled)
             } else if style.hovered {
-                (ACCENT_HOVER, None, WHITE)
+                (th.accent_hover, None, th.on_accent)
             } else {
-                (ACCENT, None, WHITE)
+                (th.accent, None, th.on_accent)
             }
         }
         ButtonVariant::Secondary => {
             if style.disabled {
-                (TOOLBAR_HOVER, Some(TOOLBAR_BORDER), TOOLBAR_ICON_DISABLED)
+                (th.toolbar_hover, Some(th.border), th.toolbar_icon_disabled)
             } else if style.hovered {
-                (TOOLBAR_HOVER, Some(CONTROL_BORDER), TOOLBAR_ICON)
+                (th.toolbar_hover, Some(th.control_border), th.toolbar_icon)
             } else {
-                (WHITE, Some(CONTROL_BORDER), TOOLBAR_ICON)
+                (th.surface, Some(th.control_border), th.toolbar_icon)
             }
         }
         ButtonVariant::Danger => {
             if style.disabled {
-                (TOOLBAR_HOVER, None, TOOLBAR_ICON_DISABLED)
+                (th.toolbar_hover, None, th.toolbar_icon_disabled)
             } else if style.hovered {
-                (DANGER_BTN_HOVER, None, WHITE)
+                (th.danger_btn_hover, None, PURE_WHITE)
             } else {
-                (DANGER_BTN_BG, None, WHITE)
+                (th.danger_btn_bg, None, PURE_WHITE)
             }
         }
     };
@@ -439,7 +536,7 @@ pub(crate) fn draw_modern_button(
     });
 }
 
-/// 绘制现代化圆角单行输入框（支持聚焦蓝框与输入光标提示）。
+/// 绘制现代化圆角单行输入框（支持聚焦主题框与输入光标提示）。
 pub(crate) fn draw_modern_input(
     surface: &mut Surface<'_>,
     rect: PhysicalRect,
@@ -449,13 +546,14 @@ pub(crate) fn draw_modern_input(
     pt: PanelTheme,
     texts: &mut Vec<TextRun>,
 ) {
-    surface.fill_rounded_rect(rect, pt.ctrl_radius, WHITE);
+    let th = theme::current();
+    surface.fill_rounded_rect(rect, pt.ctrl_radius, th.surface);
     let border = if focused {
-        ACCENT
+        th.accent
     } else if hovered {
-        TEXT_HINT
+        th.text_hint
     } else {
-        CONTROL_BORDER
+        th.control_border
     };
     surface.stroke_rounded_rect(
         rect,
@@ -473,7 +571,7 @@ pub(crate) fn draw_modern_input(
             text: value.to_string(),
             style: TextStyle::UiBody,
             align: TextAlign::LeftEllipsis,
-            color: TOOLBAR_ICON,
+            color: th.toolbar_icon,
         });
     }
 }
@@ -559,7 +657,7 @@ pub(crate) fn apply_rounded_window_region(hwnd: HWND, width: i32, height: i32, r
         )
         .is_ok();
         if dwm_ok {
-            let border = rgba_to_colorref(TOOLBAR_BORDER);
+            let border = rgba_to_colorref(theme::current().border);
             let _ = DwmSetWindowAttribute(
                 hwnd,
                 DWMWA_BORDER_COLOR,
@@ -839,15 +937,17 @@ impl FloatingTooltip {
         let s = self.scale;
         let t = ToolbarTheme::for_scale(s);
         let (tip_w, tip_h, _, _) = measure_tooltip(label, keys, s);
-        let screen_w = unsafe { GetSystemMetrics(SM_CXSCREEN) };
-        let screen_h = unsafe { GetSystemMetrics(SM_CYSCREEN) };
+        let work = monitor_work_area_for_hwnd(bar_hwnd);
+        let min_x = work.x + 8;
+        let min_y = work.y + 4;
+        let max_x = (work.right() - tip_w - 8).max(min_x);
         let anchor_cx = bar_rc.left + btn_rect.x + btn_rect.width as i32 / 2;
         let tip_gap = t.tooltip_gap;
-        let tip_x = (anchor_cx - tip_w / 2).clamp(8, (screen_w - tip_w - 8).max(8));
-        let tip_y = if bar_rc.top - tip_gap - tip_h >= 4 {
+        let tip_x = (anchor_cx - tip_w / 2).clamp(min_x, max_x);
+        let tip_y = if bar_rc.top - tip_gap - tip_h >= min_y {
             bar_rc.top - tip_gap - tip_h
         } else {
-            (bar_rc.bottom + tip_gap).min((screen_h - tip_h - 4).max(4))
+            (bar_rc.bottom + tip_gap).min((work.bottom() - tip_h - 4).max(min_y))
         };
 
         ACTIVE_TOOLTIP.with(|slot| {
@@ -922,8 +1022,9 @@ unsafe extern "system" fn tooltip_wnd_proc(
                     let mut bgra = vec![0u8; (w as usize) * (h as usize) * 4];
                     let mut texts = Vec::with_capacity(4);
                     {
+                        let th = theme::current();
                         let mut surface = Surface::new(w as usize, h as usize, &mut bgra);
-                        surface.fill_rect(0, 0, w, h, WHITE);
+                        surface.fill_rect(0, 0, w, h, th.surface);
                         draw_tooltip_card(
                             &mut surface,
                             PhysicalRect::new(0, 0, w as u32, h as u32),
@@ -987,10 +1088,9 @@ pub(crate) fn compute_popover_placement(
             return None;
         }
     }
-    let screen_w = unsafe { GetSystemMetrics(SM_CXSCREEN) };
-    let screen_h = unsafe { GetSystemMetrics(SM_CYSCREEN) };
+    let work_area = monitor_work_area_for_hwnd(bar_hwnd);
     Some(compute_popover_placement_in_bounds(
-        bar_rc, anchor_btn, card_w, item_count, scale, screen_w, screen_h,
+        bar_rc, anchor_btn, card_w, item_count, scale, work_area,
     ))
 }
 
@@ -1000,8 +1100,7 @@ fn compute_popover_placement_in_bounds(
     card_w: i32,
     item_count: usize,
     scale: f32,
-    screen_w: i32,
-    screen_h: i32,
+    work_area: PhysicalRect,
 ) -> PopoverPlacement {
     let t = ToolbarTheme::for_scale(scale);
     let pad = t.popover_pad;
@@ -1018,17 +1117,22 @@ fn compute_popover_placement_in_bounds(
     let win_w = card_w + shadow_pad * 2;
     let win_h = card_h + arrow_h_i + shadow_pad * 2;
 
+    let min_x = work_area.x + 8;
+    let max_x = (work_area.right() - card_w - 8).max(min_x);
+    let min_y = work_area.y + 8;
+    let max_y = (work_area.bottom() - card_h - 8).max(min_y);
+
     let anchor_cx_screen = bar_rc.left + anchor_btn.x + anchor_btn.width as i32 / 2;
-    let card_screen_x = (anchor_cx_screen - card_w / 2).clamp(8, (screen_w - card_w - 8).max(8));
+    let card_screen_x = (anchor_cx_screen - card_w / 2).clamp(min_x, max_x);
     let win_x = card_screen_x - shadow_pad;
 
     let gap = t.popover_gap;
-    let arrow_down = bar_rc.top - gap - arrow_h_i - card_h >= 8;
+    let arrow_down = bar_rc.top - gap - arrow_h_i - card_h >= min_y;
     let (win_y, card_y) = if arrow_down {
         let card_screen_y = bar_rc.top - gap - arrow_h_i - card_h;
         (card_screen_y - shadow_pad, shadow_pad)
     } else {
-        let card_screen_y = (bar_rc.bottom + gap + arrow_h_i).min((screen_h - card_h - 8).max(8));
+        let card_screen_y = (bar_rc.bottom + gap + arrow_h_i).min(max_y);
         (
             card_screen_y - arrow_h_i - shadow_pad,
             shadow_pad + arrow_h_i,
@@ -1214,6 +1318,7 @@ pub(crate) fn render_popover_menu_layered(
     scale: f32,
 ) {
     let t = ToolbarTheme::for_scale(scale);
+    let th = theme::current();
     let w = placement.win_w as usize;
     let h = placement.win_h as usize;
     let mut bgra = vec![0u8; w * h * 4];
@@ -1222,9 +1327,12 @@ pub(crate) fn render_popover_menu_layered(
     let shadow_dy = 2.5 * t.scale;
     let shadow_radius = 9.5 * t.scale;
     let shadow_peak = 0.16_f32;
-    let br = TOOLBAR_BORDER.r as f32;
-    let bg = TOOLBAR_BORDER.g as f32;
-    let bb = TOOLBAR_BORDER.b as f32;
+    let br = th.border.r as f32;
+    let bg = th.border.g as f32;
+    let bb = th.border.b as f32;
+    let sr = th.surface.r as f32;
+    let sg = th.surface.g as f32;
+    let sb = th.surface.b as f32;
 
     for py in 0..h {
         let fy = py as f32 + 0.5;
@@ -1233,7 +1341,7 @@ pub(crate) fn render_popover_menu_layered(
             let d = sd_popover_bubble(fx, fy, placement, t);
             let d_sh = sd_popover_bubble(fx, fy - shadow_dy, placement, t);
 
-            // 预乘 Alpha 合成：底层柔和阴影 -> 气泡细边框 -> 纯白卡片内部
+            // 预乘 Alpha 合成：底层柔和阴影 -> 气泡细边框 -> 主题表面卡片内部
             let mut a = if d_sh < shadow_radius {
                 let norm = (d_sh.max(0.0) / shadow_radius).clamp(0.0, 1.0);
                 (1.0 - norm).powf(2.4) * shadow_peak
@@ -1256,9 +1364,9 @@ pub(crate) fn render_popover_menu_layered(
             let cov_inner = (0.5 - (d + t.border_width)).clamp(0.0, 1.0);
             if cov_inner > 0.0 {
                 let inv = 1.0 - cov_inner;
-                r = 255.0 * cov_inner + r * inv;
-                g = 255.0 * cov_inner + g * inv;
-                b = 255.0 * cov_inner + b * inv;
+                r = sr * cov_inner + r * inv;
+                g = sg * cov_inner + g * inv;
+                b = sb * cov_inner + b * inv;
                 a = cov_inner + a * inv;
             }
 
@@ -1287,16 +1395,16 @@ pub(crate) fn render_popover_menu_layered(
             text: spec.title.into(),
             style: TextStyle::UiSemibold,
             align: TextAlign::Center,
-            color: TEXT_HINT,
+            color: th.text_hint,
         });
 
         for (i, (&label, &r)) in spec.items.iter().zip(&placement.item_rects).enumerate() {
             let selected = spec.selected == i;
             let hovered = spec.hovered == Some(i);
             if selected {
-                surface.fill_rounded_rect(r, t.btn_radius, ACCENT);
+                surface.fill_rounded_rect(r, t.btn_radius, th.accent);
             } else if hovered {
-                surface.fill_rounded_rect(r, t.btn_radius, TOOLBAR_HOVER);
+                surface.fill_rounded_rect(r, t.btn_radius, th.toolbar_hover);
             }
             texts.push(TextRun {
                 x: r.x,
@@ -1306,7 +1414,11 @@ pub(crate) fn render_popover_menu_layered(
                 text: label.into(),
                 style: TextStyle::UiSemibold,
                 align: TextAlign::Center,
-                color: if selected { WHITE } else { TOOLBAR_ICON },
+                color: if selected {
+                    th.on_accent
+                } else {
+                    th.toolbar_icon
+                },
             });
         }
     }
@@ -1333,13 +1445,14 @@ mod tests {
     #[test]
     fn popover_flips_arrow_and_hits_items() {
         let btn = PhysicalRect::new(30, 6, 62, 38);
+        let work = PhysicalRect::new(0, 0, 1920, 1080);
         let bar_low = RECT {
             left: 500,
             top: 600,
             right: 800,
             bottom: 650,
         };
-        let above = compute_popover_placement_in_bounds(bar_low, btn, 108, 4, 1.0, 1920, 1080);
+        let above = compute_popover_placement_in_bounds(bar_low, btn, 108, 4, 1.0, work);
         assert!(above.arrow_down);
         assert_eq!(above.item_rects.len(), 4);
         let second = above.item_rects[1];
@@ -1354,9 +1467,22 @@ mod tests {
             right: 800,
             bottom: 70,
         };
-        let below = compute_popover_placement_in_bounds(bar_top, btn, 108, 4, 1.0, 1920, 1080);
+        let below = compute_popover_placement_in_bounds(bar_top, btn, 108, 4, 1.0, work);
         assert!(!below.arrow_down);
         assert!(below.card_rect.y > above.card_rect.y);
+
+        // 副屏（左侧/上方负坐标）不应被裁剪回主屏
+        let sec_work = PhysicalRect::new(-1920, -1080, 1920, 1080);
+        let sec_bar = RECT {
+            left: -1400,
+            top: -400,
+            right: -1100,
+            bottom: -350,
+        };
+        let sec_place = compute_popover_placement_in_bounds(sec_bar, btn, 108, 4, 1.0, sec_work);
+        assert!(sec_place.arrow_down);
+        assert!(sec_place.win_x < 0 && sec_place.win_x >= sec_work.x);
+        assert!(sec_place.win_y < 0 && sec_place.win_y >= sec_work.y);
     }
 
     #[test]
@@ -1369,7 +1495,14 @@ mod tests {
             right: 800,
             bottom: 650,
         };
-        let placement = compute_popover_placement_in_bounds(bar_low, btn, 108, 4, 1.0, 1920, 1080);
+        let placement = compute_popover_placement_in_bounds(
+            bar_low,
+            btn,
+            108,
+            4,
+            1.0,
+            PhysicalRect::new(0, 0, 1920, 1080),
+        );
         let card = placement.card_rect;
         let d_center = sd_popover_bubble(
             card.x as f32 + card.width as f32 * 0.5,

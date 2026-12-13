@@ -22,11 +22,11 @@ use rustpin_platform::{
 };
 use tracing::{error, info};
 use windows::core::{w, HSTRING};
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateFontW, DeleteObject, EndPaint, GetStockObject, InvalidateRect, SetBkColor,
-    SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH,
-    FF_DONTCARE, FW_NORMAL, HDC, HFONT, OUT_DEFAULT_PRECIS, PAINTSTRUCT, WHITE_BRUSH,
+    BeginPaint, CreateFontW, DeleteObject, EndPaint, InvalidateRect, CLEARTYPE_QUALITY,
+    CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, FF_DONTCARE, FW_NORMAL, HDC, HFONT,
+    OUT_DEFAULT_PRECIS, PAINTSTRUCT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -45,19 +45,17 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WNDPROC, WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 
-use crate::canvas::COLOR_PALETTE;
+use crate::canvas::{COLOR_PALETTE, PALETTE_LEN};
 use crate::config::{apply_auto_start, AnnotationPrefs, AppConfig};
 use crate::floating_ui::{
-    apply_cursor, apply_window_app_icon, blit_surface_with_overlay, draw_modern_button,
-    mouse_point, track_mouse_leave, window_scale_factor, ButtonStyle, ButtonVariant, CursorKind,
-    WM_MOUSELEAVE,
+    apply_cursor, apply_edit_surface_colors, apply_window_app_icon, blit_surface_with_overlay,
+    draw_modern_button, mouse_point, track_mouse_leave, window_scale_factor, ButtonStyle,
+    ButtonVariant, CursorKind, WM_MOUSELEAVE,
 };
 use crate::icons::{draw_settings_icon, SettingsIconKind};
 use crate::render::Surface;
 use crate::text::{FontSet, TextAlign, TextRun, TextStyle};
-use crate::theme::{
-    PanelTheme, ACCENT, PANEL_CANVAS_BG, TOOLBAR_BORDER, TOOLBAR_HOVER, TOOLBAR_ICON, WHITE,
-};
+use crate::theme::{self, PanelTheme, ACCENT_PRESETS, THEME_OPTIONS};
 use crate::updater::{
     check_latest_release, download_and_install, DownloadProgress, UpdateCheckResult, UpdateSource,
     UpdateSourcePref,
@@ -76,8 +74,11 @@ const TIMER_RESET_CONFIRM: usize = 102;
 const NOTICE_DURATION_MS: u32 = 3500;
 const RESET_CONFIRM_DURATION_MS: u32 = 3500;
 
-pub(super) const UPDATE_SOURCE_OPTIONS: [(&str, &str); 2] =
-    [("cnb", "CNB 国内源"), ("github", "GitHub")];
+pub(super) const UPDATE_SOURCE_OPTIONS: [(&str, &str); 3] = [
+    ("auto", "自动（CNB 优先，失败降级 GitHub）"),
+    ("cnb", "CNB 国内源"),
+    ("github", "GitHub"),
+];
 
 enum UpdateEvent {
     Checked(UpdateCheckResult),
@@ -104,7 +105,7 @@ pub(super) const SNAP_MODE_OPTIONS: [(bool, &str); 2] = [
 ];
 
 pub(super) const PIN_CARD_STYLE_OPTIONS: [(&str, &str); 2] = [
-    ("elevated", "蓝光晕阴影（推荐）"),
+    ("elevated", "主题光晕阴影（推荐）"),
     ("minimal", "极简柔和灰影"),
 ];
 
@@ -206,6 +207,7 @@ impl SettingsTab {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum DropdownId {
+    UiTheme,
     UpdateSource,
     HistoryLimit,
     SnapMode,
@@ -223,6 +225,8 @@ pub(super) enum DropdownId {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum InputId {
+    UiAccentHex,
+    PaletteSlotHex,
     SaveDir,
     FilePrefix,
     WatermarkText,
@@ -260,6 +264,9 @@ pub(super) enum ControlId {
     CheckPinTopmost,
     CheckTextOutline,
     CheckOcrFallback,
+    SelectUiAccent(usize),
+    SelectPaletteSlot(usize),
+    ApplyPalettePreset(usize),
     Dropdown(DropdownId),
     DropdownOption(DropdownId, usize),
     Input(InputId),
@@ -285,20 +292,54 @@ pub(super) enum ControlId {
     ScrollbarThumb,
 }
 
-fn input_field_mut(cfg: &mut AppConfig, id: InputId) -> &mut String {
-    match id {
-        InputId::SaveDir => &mut cfg.save_dir,
-        InputId::FilePrefix => &mut cfg.file_prefix,
-        InputId::WatermarkText => &mut cfg.annotation.watermark_text,
-        InputId::LocalOcrBridge => &mut cfg.local_ocr_bridge,
-        InputId::LocalOcrExe => &mut cfg.local_ocr_exe,
-        InputId::LocalOcrDir => &mut cfg.local_ocr_dir,
-        InputId::PpOcrWorker => &mut cfg.pp_ocr_worker,
-        InputId::PpOcrModels => &mut cfg.pp_ocr_models,
-        InputId::AiOcrEndpoint => &mut cfg.ai_ocr_endpoint,
-        InputId::AiOcrModel => &mut cfg.ai_ocr_model,
-        InputId::AiOcrApiKey => &mut cfg.ai_ocr_api_key,
+fn format_rgba_hex(c: rustpin_core::Rgba) -> String {
+    if c.a == 255 {
+        format!("#{:02X}{:02X}{:02X}", c.r, c.g, c.b)
+    } else {
+        format!("#{:02X}{:02X}{:02X}{:02X}", c.r, c.g, c.b, c.a)
     }
+}
+
+fn input_field_mut(cfg: &mut AppConfig, id: InputId) -> Option<&mut String> {
+    match id {
+        InputId::UiAccentHex | InputId::PaletteSlotHex => None,
+        InputId::SaveDir => Some(&mut cfg.save_dir),
+        InputId::FilePrefix => Some(&mut cfg.file_prefix),
+        InputId::WatermarkText => Some(&mut cfg.annotation.watermark_text),
+        InputId::LocalOcrBridge => Some(&mut cfg.local_ocr_bridge),
+        InputId::LocalOcrExe => Some(&mut cfg.local_ocr_exe),
+        InputId::LocalOcrDir => Some(&mut cfg.local_ocr_dir),
+        InputId::PpOcrWorker => Some(&mut cfg.pp_ocr_worker),
+        InputId::PpOcrModels => Some(&mut cfg.pp_ocr_models),
+        InputId::AiOcrEndpoint => Some(&mut cfg.ai_ocr_endpoint),
+        InputId::AiOcrModel => Some(&mut cfg.ai_ocr_model),
+        InputId::AiOcrApiKey => Some(&mut cfg.ai_ocr_api_key),
+    }
+}
+
+fn current_input_text(st: &SettingsState, id: InputId) -> String {
+    match id {
+        InputId::UiAccentHex => st.accent_hex_draft.clone(),
+        InputId::PaletteSlotHex => st.palette_hex_draft.clone(),
+        InputId::SaveDir => st.config.save_dir.clone(),
+        InputId::FilePrefix => st.config.file_prefix.clone(),
+        InputId::WatermarkText => st.config.annotation.watermark_text.clone(),
+        InputId::LocalOcrBridge => st.config.local_ocr_bridge.clone(),
+        InputId::LocalOcrExe => st.config.local_ocr_exe.clone(),
+        InputId::LocalOcrDir => st.config.local_ocr_dir.clone(),
+        InputId::PpOcrWorker => st.config.pp_ocr_worker.clone(),
+        InputId::PpOcrModels => st.config.pp_ocr_models.clone(),
+        InputId::AiOcrEndpoint => st.config.ai_ocr_endpoint.clone(),
+        InputId::AiOcrModel => st.config.ai_ocr_model.clone(),
+        InputId::AiOcrApiKey => st.config.ai_ocr_api_key.clone(),
+    }
+}
+
+fn sync_hex_drafts(st: &mut SettingsState) {
+    st.accent_hex_draft = st.config.ui_accent.clone();
+    let idx = st.selected_palette_slot.min(PALETTE_LEN - 1);
+    st.selected_palette_slot = idx;
+    st.palette_hex_draft = format_rgba_hex(st.config.annotation.palette[idx]);
 }
 
 enum ModalDialogAction {
@@ -337,6 +378,9 @@ struct SettingsState {
     fonts: FontSet,
     bgra: Vec<u8>,
     config: AppConfig,
+    selected_palette_slot: usize,
+    accent_hex_draft: String,
+    palette_hex_draft: String,
     active_hotkeys: ActiveHotkeys,
     recording_hotkey: Option<HotkeyTarget>,
     tab: SettingsTab,
@@ -397,6 +441,7 @@ pub fn open_settings_window(
                 st.recording_hotkey = None;
                 st.confirm_reset = false;
                 st.saved_notice = None;
+                sync_hex_drafts(st);
             }
         });
         unsafe {
@@ -499,6 +544,9 @@ pub fn open_settings_window(
         ed
     };
 
+    let init_accent = current.ui_accent.clone();
+    let init_pal_hex = format_rgba_hex(current.annotation.palette[0]);
+
     SETTINGS_WIN.with(|slot| {
         *slot.borrow_mut() = Some(SettingsState {
             hwnd,
@@ -511,6 +559,9 @@ pub fn open_settings_window(
             fonts: FontSet::new(scale),
             bgra: vec![0u8; (cw as usize) * (ch as usize) * 4],
             config: current.clone(),
+            selected_palette_slot: 0,
+            accent_hex_draft: init_accent,
+            palette_hex_draft: init_pal_hex,
             active_hotkeys,
             recording_hotkey: None,
             tab: SettingsTab::System,
@@ -626,13 +677,14 @@ fn render_settings(st: &mut SettingsState, hdc: HDC) {
     st.hits.clear();
     let mut texts = Vec::with_capacity(56);
 
+    let th = theme::current();
     {
         let mut surface = Surface::new(w as usize, h as usize, &mut st.bgra);
 
         // 1. 左右两栏底色与分隔线
-        surface.fill_rect(0, 0, side_w, h, WHITE);
-        surface.fill_rect(side_w, 0, w - side_w, h, PANEL_CANVAS_BG);
-        surface.fill_rect(side_w, 0, 1, h, TOOLBAR_BORDER);
+        surface.fill_rect(0, 0, side_w, h, th.surface);
+        surface.fill_rect(side_w, 0, w - side_w, h, th.canvas_bg);
+        surface.fill_rect(side_w, 0, 1, h, th.border);
 
         // 2. 左侧导航菜单项
         let nav_pad = (12.0 * s).round() as i32;
@@ -645,11 +697,15 @@ fn render_settings(st: &mut SettingsState, hdc: HDC) {
             let active = st.tab == tab;
             let hovered = st.hovered == Some(ControlId::Tab(tab));
             if active {
-                surface.fill_rounded_rect(rect, 8.0 * s, ACCENT);
+                surface.fill_rounded_rect(rect, 8.0 * s, th.accent);
             } else if hovered {
-                surface.fill_rounded_rect(rect, 8.0 * s, TOOLBAR_HOVER);
+                surface.fill_rounded_rect(rect, 8.0 * s, th.toolbar_hover);
             }
-            let fg = if active { WHITE } else { TOOLBAR_ICON };
+            let fg = if active {
+                th.on_accent
+            } else {
+                th.toolbar_icon
+            };
             draw_tab_icon(
                 &mut surface,
                 tab,
@@ -715,6 +771,9 @@ fn render_settings(st: &mut SettingsState, hdc: HDC) {
         let tab = st.tab;
         let view = TabView {
             config: &st.config,
+            selected_palette_slot: st.selected_palette_slot,
+            accent_hex_draft: &st.accent_hex_draft,
+            palette_hex_draft: &st.palette_hex_draft,
             active_hotkeys: &st.active_hotkeys,
             recording_hotkey: st.recording_hotkey,
             show_ai_api_key: st.show_ai_api_key,
@@ -850,9 +909,7 @@ unsafe extern "system" fn settings_wnd_proc(
         WM_ERASEBKGND => LRESULT(1),
         WM_CTLCOLOREDIT => {
             let hdc = HDC(wparam.0 as *mut _);
-            SetBkColor(hdc, COLORREF(0x00FF_FFFF));
-            SetTextColor(hdc, COLORREF(0x0029_231F));
-            LRESULT(GetStockObject(WHITE_BRUSH).0 as isize)
+            LRESULT(apply_edit_surface_colors(hdc))
         }
         WM_COMMAND => {
             let code = ((wparam.0 >> 16) & 0xFFFF) as u32;
@@ -872,6 +929,9 @@ unsafe extern "system" fn settings_wnd_proc(
                         } else if code == EN_KILLFOCUS && !st.syncing_edit {
                             if let Some(inp) = st.focused_input.take() {
                                 apply_edit_text(st, inp);
+                                if matches!(inp, InputId::UiAccentHex | InputId::PaletteSlotHex) {
+                                    sync_hex_drafts(st);
+                                }
                                 hide_edit = Some(st.inline_edit);
                                 let _ = InvalidateRect(hwnd, None, false);
                             }
@@ -905,6 +965,9 @@ unsafe extern "system" fn settings_wnd_proc(
                         st.open_dropdown = None;
                         if let Some(inp) = st.focused_input.take() {
                             apply_edit_text(st, inp);
+                            if matches!(inp, InputId::UiAccentHex | InputId::PaletteSlotHex) {
+                                sync_hex_drafts(st);
+                            }
                             hide_edit = Some(st.inline_edit);
                         }
                         let _ = InvalidateRect(hwnd, None, false);
@@ -1067,6 +1130,9 @@ unsafe extern "system" fn settings_wnd_proc(
                     if next != st.scroll_y {
                         if let Some(inp) = st.focused_input.take() {
                             apply_edit_text(st, inp);
+                            if matches!(inp, InputId::UiAccentHex | InputId::PaletteSlotHex) {
+                                sync_hex_drafts(st);
+                            }
                             hide_edit = Some(st.inline_edit);
                         }
                         st.scroll_y = next;
@@ -1090,6 +1156,9 @@ unsafe extern "system" fn settings_wnd_proc(
                     let hit = st.hits.iter().rev().find(|h| h.rect.contains(pt)).copied();
                     if let Some(prev_inp) = st.focused_input.take() {
                         apply_edit_text(st, prev_inp);
+                        if matches!(prev_inp, InputId::UiAccentHex | InputId::PaletteSlotHex) {
+                            sync_hex_drafts(st);
+                        }
                         hide_edit = Some(st.inline_edit);
                     }
                     if !matches!(hit.map(|h| h.id), Some(ControlId::RecordHotkey(_))) {
@@ -1175,13 +1244,40 @@ unsafe extern "system" fn settings_wnd_proc(
                             st.open_dropdown = None;
                             if st.config.annotation.palette != COLOR_PALETTE {
                                 st.config.annotation.palette = COLOR_PALETTE;
-                                persist_config(st, "已恢复默认 6 格色板", false);
+                                sync_hex_drafts(st);
+                                persist_config(st, "已恢复默认 8 格色板（红蓝黑紫…）", false);
+                            }
+                        }
+                        Some((ControlId::SelectUiAccent(idx), _)) => {
+                            st.open_dropdown = None;
+                            if let Some(&(hex, name)) = ACCENT_PRESETS.get(idx) {
+                                st.config.ui_accent = hex.to_string();
+                                st.accent_hex_draft = hex.to_string();
+                                persist_config(st, &format!("主题强调色已切换 · {name}"), false);
+                            }
+                        }
+                        Some((ControlId::SelectPaletteSlot(idx), _)) => {
+                            st.open_dropdown = None;
+                            if idx < PALETTE_LEN {
+                                st.selected_palette_slot = idx;
+                                sync_hex_drafts(st);
+                            }
+                        }
+                        Some((ControlId::ApplyPalettePreset(idx), _)) => {
+                            st.open_dropdown = None;
+                            if let Some(&(name, pal)) = crate::canvas::PALETTE_PRESETS.get(idx) {
+                                if st.config.annotation.palette != pal {
+                                    st.config.annotation.palette = pal;
+                                    sync_hex_drafts(st);
+                                    persist_config(st, &format!("已应用「{name}」色板"), false);
+                                }
                             }
                         }
                         Some((ControlId::ResetAnnotationPrefs, _)) => {
                             st.open_dropdown = None;
                             if st.config.annotation != AnnotationPrefs::default() {
                                 st.config.annotation = AnnotationPrefs::default();
+                                sync_hex_drafts(st);
                                 persist_config(st, "已重置标注偏好", false);
                             }
                         }
@@ -1194,7 +1290,7 @@ unsafe extern "system" fn settings_wnd_proc(
                         }
                         Some((ControlId::BrowseFolder(inp), _)) => {
                             st.open_dropdown = None;
-                            let cur = input_field_mut(&mut st.config, inp).trim().to_string();
+                            let cur = current_input_text(st, inp).trim().to_string();
                             let initial = (!cur.is_empty()).then(|| PathBuf::from(cur));
                             let title = match inp {
                                 InputId::SaveDir => "选择截图默认保存目录",
@@ -1210,7 +1306,7 @@ unsafe extern "system" fn settings_wnd_proc(
                         }
                         Some((ControlId::BrowseFile(inp), _)) => {
                             st.open_dropdown = None;
-                            let cur = input_field_mut(&mut st.config, inp).trim().to_string();
+                            let cur = current_input_text(st, inp).trim().to_string();
                             let initial = (!cur.is_empty()).then(|| PathBuf::from(cur));
                             let (title, filter) = match inp {
                                 InputId::LocalOcrBridge => (
@@ -1256,7 +1352,7 @@ unsafe extern "system" fn settings_wnd_proc(
                             st.focused_input = Some(inp);
                             st.syncing_edit = true;
                             hide_edit = None;
-                            let val = input_field_mut(&mut st.config, inp).clone();
+                            let val = current_input_text(st, inp);
                             let mask = inp == InputId::AiOcrApiKey && !st.show_ai_api_key;
                             open_edit = Some((st.inline_edit, val, rect, st.scale, mask));
                         }
@@ -1328,11 +1424,13 @@ unsafe extern "system" fn settings_wnd_proc(
                                         Some((true, "正在下载并校验安装包...".into(), None));
                                     let (tx, rx) = mpsc::channel();
                                     st.update_events = Some(rx);
+                                    let pref = UpdateSourcePref::from_key(&st.config.update_source);
                                     let _ = SetTimer(hwnd, TIMER_UPDATE, 150, None);
                                     std::thread::spawn(move || {
-                                        let result = download_and_install(&tag, source, &mut |p| {
-                                            let _ = tx.send(UpdateEvent::Progress(p));
-                                        });
+                                        let result =
+                                            download_and_install(&tag, source, pref, &mut |p| {
+                                                let _ = tx.send(UpdateEvent::Progress(p));
+                                            });
                                         let _ = tx.send(UpdateEvent::Installed(result));
                                     });
                                 }
@@ -1384,12 +1482,16 @@ unsafe extern "system" fn settings_wnd_proc(
                                     let res = engine.test_connection().map_err(|e| e.to_string());
                                     let payload = Box::into_raw(Box::new(res));
                                     unsafe {
-                                        let _ = PostMessageW(
+                                        if PostMessageW(
                                             HWND(hwnd_raw as *mut _),
                                             WM_AI_TEST_DONE,
                                             WPARAM(0),
                                             LPARAM(payload as isize),
-                                        );
+                                        )
+                                        .is_err()
+                                        {
+                                            drop(Box::from_raw(payload));
+                                        }
                                     }
                                 });
                             }
@@ -1400,6 +1502,7 @@ unsafe extern "system" fn settings_wnd_proc(
                                 clear_reset_confirm(st);
                                 st.config = AppConfig::default();
                                 st.ai_test_status = None;
+                                sync_hex_drafts(st);
                                 persist_config(st, "已恢复全部默认设置", true);
                             } else {
                                 st.confirm_reset = true;
@@ -1606,6 +1709,14 @@ unsafe fn poll_update_events(hwnd: HWND) -> LRESULT {
 
 fn apply_dropdown_choice(st: &mut SettingsState, dd_id: DropdownId, idx: usize) {
     match dd_id {
+        DropdownId::UiTheme => {
+            if let Some(&(k, label)) = THEME_OPTIONS.get(idx) {
+                if st.config.ui_theme != k {
+                    st.config.ui_theme = k.to_string();
+                    persist_config(st, &format!("界面风格已切换 · {label}"), false);
+                }
+            }
+        }
         DropdownId::HistoryLimit => {
             if let Some(&(v, _)) = HISTORY_LIMIT_OPTIONS.get(idx) {
                 st.config.history_limit = v;
@@ -1707,8 +1818,10 @@ fn run_modal_dialog(hwnd: HWND, action: ModalDialogAction) {
             let path_str = chosen.to_string_lossy().into_owned();
             SETTINGS_WIN.with(|slot| {
                 if let Some(st) = slot.borrow_mut().as_mut() {
-                    *input_field_mut(&mut st.config, input) = path_str;
-                    persist_config(st, "目录路径已更新", false);
+                    if let Some(slot_ref) = input_field_mut(&mut st.config, input) {
+                        *slot_ref = path_str;
+                        persist_config(st, "目录路径已更新", false);
+                    }
                     unsafe {
                         let _ = InvalidateRect(hwnd, None, false);
                     }
@@ -1727,8 +1840,10 @@ fn run_modal_dialog(hwnd: HWND, action: ModalDialogAction) {
             let path_str = chosen.to_string_lossy().into_owned();
             SETTINGS_WIN.with(|slot| {
                 if let Some(st) = slot.borrow_mut().as_mut() {
-                    *input_field_mut(&mut st.config, input) = path_str;
-                    persist_config(st, "文件路径已更新", false);
+                    if let Some(slot_ref) = input_field_mut(&mut st.config, input) {
+                        *slot_ref = path_str;
+                        persist_config(st, "文件路径已更新", false);
+                    }
                     unsafe {
                         let _ = InvalidateRect(hwnd, None, false);
                     }
@@ -1744,7 +1859,7 @@ fn run_modal_dialog(hwnd: HWND, action: ModalDialogAction) {
             let title = if redacted {
                 "导出脱敏配置文件（不含 API Key）"
             } else {
-                "导出完整配置文件"
+                "导出配置文件"
             };
             let Some(dest) = save_file_dialog(
                 hwnd,
@@ -1794,6 +1909,7 @@ fn run_modal_dialog(hwnd: HWND, action: ModalDialogAction) {
                         Ok(content) => {
                             st.config = AppConfig::from_toml_str(&content);
                             st.ai_test_status = None;
+                            sync_hex_drafts(st);
                             persist_config(st, "配置文件已导入并生效", true);
                         }
                         Err(err) => {
@@ -1821,22 +1937,71 @@ fn read_edit_text(hwnd: HWND) -> String {
     }
 }
 
+fn parse_palette_hex(raw: &str) -> Option<rustpin_core::Rgba> {
+    let s = raw.trim();
+    let hex = s.strip_prefix('#').unwrap_or(s);
+    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    match hex.len() {
+        6 => {
+            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+            Some(rustpin_core::Rgba::new(r, g, b, 255))
+        }
+        8 => {
+            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+            let a = u8::from_str_radix(&hex[6..8], 16).ok()?;
+            Some(rustpin_core::Rgba::new(r, g, b, a))
+        }
+        _ => None,
+    }
+}
+
 fn apply_edit_text(st: &mut SettingsState, inp: InputId) {
     let mut text = read_edit_text(st.inline_edit);
     if inp == InputId::FilePrefix {
         text.retain(|ch| !matches!(ch, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|'));
     }
     let trimmed = text.trim_matches('"').to_string();
-    let slot = input_field_mut(&mut st.config, inp);
-    if *slot != trimmed {
-        *slot = trimmed;
-        if matches!(
-            inp,
-            InputId::AiOcrEndpoint | InputId::AiOcrModel | InputId::AiOcrApiKey
-        ) {
-            st.ai_test_status = None;
+    match inp {
+        InputId::UiAccentHex => {
+            st.accent_hex_draft = trimmed.clone();
+            if let Some(norm) = theme::normalize_accent_hex(&trimmed) {
+                if st.config.ui_accent != norm {
+                    st.config.ui_accent = norm.clone();
+                    st.accent_hex_draft = norm;
+                    persist_config(st, "主题强调色已实时生效", false);
+                }
+            }
         }
-        persist_config(st, "设置已自动保存", false);
+        InputId::PaletteSlotHex => {
+            st.palette_hex_draft = trimmed.clone();
+            if let Some(col) = parse_palette_hex(&trimmed) {
+                let idx = st.selected_palette_slot.min(PALETTE_LEN - 1);
+                if st.config.annotation.palette[idx] != col {
+                    st.config.annotation.palette[idx] = col;
+                    persist_config(st, &format!("第 {} 格色块已更新", idx + 1), false);
+                }
+            }
+        }
+        _ => {
+            if let Some(slot) = input_field_mut(&mut st.config, inp) {
+                if *slot != trimmed {
+                    *slot = trimmed;
+                    if matches!(
+                        inp,
+                        InputId::AiOcrEndpoint | InputId::AiOcrModel | InputId::AiOcrApiKey
+                    ) {
+                        st.ai_test_status = None;
+                    }
+                    persist_config(st, "设置已自动保存", false);
+                }
+            }
+        }
     }
 }
 

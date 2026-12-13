@@ -16,7 +16,7 @@ use crate::icons::{
 use crate::render::{draw_toolbar_icon, Surface};
 use crate::session::ToolbarAction;
 use crate::text::{FontSet, TextAlign, TextRun, TextStyle};
-use crate::theme::{ToolbarTheme, ACCENT, DANGER, DANGER_SOFT, TEXT_HINT, TOOLBAR_ICON};
+use crate::theme::{self, ToolbarTheme};
 
 pub(super) const DELAY_PRESETS: [u32; 6] = [0, 1, 2, 3, 5, 10];
 pub(super) const DELAY_LABELS: [&str; 6] = ["无延迟", "-1s", "-2s", "-3s", "-5s", "-10s"];
@@ -272,6 +272,7 @@ pub(super) fn render_record_bar(
         draw_toolbar_divider(&mut surface, layout.divider_x, h, s);
 
         for btn in layout.buttons {
+            let th = theme::current();
             let hovered = view.hovered == Some(btn.kind);
             let is = m.icon_scale;
             let bcx = btn.rect.x as f32 + btn.rect.width as f32 * 0.5;
@@ -300,11 +301,11 @@ pub(super) fn render_record_bar(
                         ),
                     };
                     let color = if matches!(view.phase, RecordPhase::Countdown(_)) {
-                        DANGER
+                        th.danger
                     } else if popup_open {
-                        ACCENT
+                        th.accent
                     } else {
-                        TOOLBAR_ICON
+                        th.toolbar_icon
                     };
                     texts.push(TextRun {
                         x: btn.rect.x,
@@ -329,11 +330,11 @@ pub(super) fn render_record_bar(
                     );
                     let fmt = RecordFormat::ALL[view.format_idx];
                     let color = if view.phase != RecordPhase::Idle {
-                        TEXT_HINT
+                        th.text_hint
                     } else if popup_open {
-                        ACCENT
+                        th.accent
                     } else {
-                        TOOLBAR_ICON
+                        th.toolbar_icon
                     };
                     texts.push(TextRun {
                         x: btn.rect.x,
@@ -358,11 +359,11 @@ pub(super) fn render_record_bar(
                     );
                     let fps = FPS_PRESETS[view.fps_idx];
                     let color = if view.phase != RecordPhase::Idle {
-                        TEXT_HINT
+                        th.text_hint
                     } else if popup_open {
-                        ACCENT
+                        th.accent
                     } else {
-                        TOOLBAR_ICON
+                        th.toolbar_icon
                     };
                     texts.push(TextRun {
                         x: btn.rect.x,
@@ -402,11 +403,11 @@ pub(super) fn render_record_bar(
                     let is_active =
                         matches!(view.phase, RecordPhase::Recording | RecordPhase::Paused);
                     if is_active {
-                        surface.fill_rounded_rect(btn.rect, m.btn_radius, DANGER_SOFT);
+                        surface.fill_rounded_rect(btn.rect, m.btn_radius, th.danger_soft);
                     } else {
                         draw_toolbar_button_bg(&mut surface, btn.rect, false, hovered, false, m);
                     }
-                    draw_record_toggle_icon(&mut surface, bcx, bcy, is, is_active, DANGER);
+                    draw_record_toggle_icon(&mut surface, bcx, bcy, is, is_active, th.danger);
                 }
                 RecordBtn::PauseToggle => {
                     let enabled =
@@ -424,7 +425,7 @@ pub(super) fn render_record_bar(
                         bcx,
                         bcy,
                         is,
-                        TOOLBAR_ICON,
+                        th.toolbar_icon,
                     );
                 }
             }

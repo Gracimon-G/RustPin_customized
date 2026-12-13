@@ -175,9 +175,11 @@ impl ScrollStitcher {
             x_start,
             x_end,
         );
+        // 已剥离过的固定尾栏高度不得回退缩小，否则临时变化的尾栏上半部分会被误并入 body 并与 footer 重复。
+        let eff_footer = (self.footer_height as usize).max(static_bottom);
 
         let active_top = static_top;
-        let active_bottom = h.saturating_sub(static_bottom);
+        let active_bottom = h.saturating_sub(eff_footer);
         if active_bottom <= active_top + 12 {
             return StitchUpdate::Unchanged;
         }
@@ -217,15 +219,17 @@ impl ScrollStitcher {
             return StitchUpdate::Unchanged;
         };
 
-        // 4. 若之前未剥离固定尾栏，而本帧检测到固定尾栏，则从 body 末尾剥离出来单独维护
+        // 4. 若本帧识别到的固定尾栏比已剥离高度更大，则从 body 末尾继续剥离差额行单独维护
         let row_bytes = w * 4;
-        if self.footer_height == 0 && static_bottom > 0 && self.body_height as usize > static_bottom
-        {
-            let keep_rows = self.body_height as usize - static_bottom;
-            self.footer = self.body[keep_rows * row_bytes..].to_vec();
-            self.body.truncate(keep_rows * row_bytes);
-            self.body_height = keep_rows as u32;
-            self.footer_height = static_bottom as u32;
+        let prev_footer_h = self.footer_height as usize;
+        if eff_footer > prev_footer_h {
+            let extra_strip = eff_footer - prev_footer_h;
+            if self.body_height as usize > extra_strip {
+                let keep_rows = self.body_height as usize - extra_strip;
+                self.body.truncate(keep_rows * row_bytes);
+                self.body_height = keep_rows as u32;
+                self.footer_height = eff_footer as u32;
+            }
         }
 
         // 5. 将新露出的条带追加到 body，并在接缝处做 4px 羽化融合
@@ -827,5 +831,68 @@ mod tests {
             }
         );
         assert_eq!(fixed_stitcher.total_width(), 148);
+    }
+
+    #[test]
+    fn sticky_footer_transient_change_does_not_duplicate_footer() {
+        let w = 120u32;
+        let win_h = 120u32;
+        let footer_h = 20u32;
+        let page = make_synthetic_page(w, 320);
+
+        let make_frame = |scroll_y: u32, top_footer_marker: [u8; 4]| {
+            let mut f = crop_window(&page, w, scroll_y, win_h);
+            let row_bytes = (w * 4) as usize;
+            for y in (win_h - footer_h) as usize..win_h as usize {
+                // 固定页脚上半部使用特征色（如状态栏分隔文字/徽标），模拟其中部分像素短暂变化
+                let px = if y < (win_h - footer_h + 8) as usize {
+                    top_footer_marker
+                } else {
+                    [200, 200, 200, 255]
+                };
+                for x in 0..w as usize {
+                    let p = y * row_bytes + x * 4;
+                    f.bgra[p..p + 4].copy_from_slice(&px);
+                }
+            }
+            f
+        };
+
+        let f0 = make_frame(0, [250, 120, 40, 255]);
+        let f1 = make_frame(30, [250, 120, 40, 255]);
+        // 第 2 帧页脚顶部 8px 临时变化，导致 static_bottom 从 20 缩水为 12
+        let f2 = make_frame(62, [10, 220, 180, 255]);
+
+        let mut stitcher = ScrollStitcher::new(&f0);
+        assert_eq!(
+            stitcher.add_frame(&f1),
+            StitchUpdate::Appended {
+                added_rows: 30,
+                total_height: win_h + 30
+            }
+        );
+        assert_eq!(
+            stitcher.add_frame(&f2),
+            StitchUpdate::Appended {
+                added_rows: 32,
+                total_height: win_h + 62
+            }
+        );
+
+        let out = stitcher.snapshot();
+        assert_eq!(out.height(), win_h + 62);
+        // 确认旧正文里绝没有混入第 2 帧临时变化的页脚标记像素，且最新页脚仅在最底部保留一次
+        let row_bytes = (w * 4) as usize;
+        let body_end = (out.height() - footer_h) as usize;
+        for y in 0..body_end {
+            let p = y * row_bytes + 40 * 4;
+            assert_ne!(&out.bgra[p..p + 4], &[250, 120, 40, 255]);
+            assert_ne!(&out.bgra[p..p + 4], &[10, 220, 180, 255]);
+        }
+        let footer_top_p = body_end * row_bytes + 40 * 4;
+        assert_eq!(
+            &out.bgra[footer_top_p..footer_top_p + 4],
+            &[10, 220, 180, 255]
+        );
     }
 }

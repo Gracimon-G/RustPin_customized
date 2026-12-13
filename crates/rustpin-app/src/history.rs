@@ -91,7 +91,7 @@ impl HistoryStore {
                 e.path.display()
             ));
         }
-        let _ = fs::write(self.index_path(), out);
+        let _ = crate::config::write_file_atomic(&self.index_path(), out.as_bytes());
     }
 
     /// 归档一条新的截图记录并按 `limit` 裁剪过期记录。
@@ -102,10 +102,17 @@ impl HistoryStore {
         limit: usize,
     ) -> std::io::Result<HistoryEntry> {
         fs::create_dir_all(&self.root)?;
+        self.reload();
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default();
-        let id = now.as_millis() as u64;
+        let now_ms = now.as_millis() as u64;
+        let id = self
+            .entries
+            .iter()
+            .map(|e| e.id)
+            .max()
+            .map_or(now_ms, |m| now_ms.max(m + 1));
         let ts = now.as_secs();
         let path = self.root.join(format!("shot_{id}.png"));
         let png_bytes = frame
@@ -134,6 +141,7 @@ impl HistoryStore {
     }
 
     pub fn delete(&mut self, id: u64) {
+        self.reload();
         if let Some(pos) = self.entries.iter().position(|e| e.id == id) {
             let removed = self.entries.remove(pos);
             let _ = fs::remove_file(removed.path);
@@ -142,6 +150,7 @@ impl HistoryStore {
     }
 
     pub fn clear(&mut self) {
+        self.reload();
         for e in self.entries.drain(..) {
             let _ = fs::remove_file(e.path);
         }
@@ -185,6 +194,35 @@ mod tests {
 
         store.clear();
         assert!(store.entries().is_empty());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn separate_store_deletion_is_not_resurrected_on_next_record() {
+        let dir = std::env::temp_dir().join(format!(
+            "rustpin_hist_sync_test_{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let mut controller = HistoryStore::open(dir.clone());
+        let frame = CapturedFrame::new(
+            PhysicalRect::new(0, 0, 4, 4),
+            [0x11, 0x22, 0x33, 0xFF].repeat(16),
+        )
+        .unwrap();
+
+        let first = controller.record_frame(&frame, "复制", 10).unwrap();
+        let mut ui = HistoryStore::open(dir.clone());
+        ui.delete(first.id);
+        assert!(ui.entries().is_empty());
+
+        let second = controller.record_frame(&frame, "贴图", 10).unwrap();
+        assert_eq!(controller.entries().len(), 1);
+        assert_eq!(controller.entries()[0].id, second.id);
+        assert!(!first.path.exists());
+
         let _ = fs::remove_dir_all(dir);
     }
 }
