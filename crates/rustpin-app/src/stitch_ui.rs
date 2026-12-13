@@ -1,6 +1,9 @@
 use std::cell::RefCell;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
-use rustpin_capture::gdi::capture_gdi;
+use rustpin_capture::gdi::{capture_gdi, GdiRegionCapturer};
 use rustpin_core::{CapturedFrame, PhysicalPoint, PhysicalRect};
 use rustpin_platform::{save_png_with_dialog, write_image_to_clipboard, PlatformError};
 use rustpin_stitch::{ScrollStitcher, StitchDirection, StitchUpdate};
@@ -11,20 +14,21 @@ use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, HDC, P
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetSystemMetrics, GetWindowRect, KillTimer,
-    PostMessageW, RegisterClassW, SetTimer, SetWindowPos, ShowWindow, WindowFromPoint, CS_HREDRAW,
-    CS_VREDRAW, HWND_TOPMOST, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SW_HIDE, SW_SHOWNOACTIVATE,
-    WM_DESTROY, WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_MOVE, WM_PAINT, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowRect, KillTimer, PostMessageW,
+    RegisterClassW, SetTimer, SetWindowPos, ShowWindow, WindowFromPoint, CS_HREDRAW, CS_VREDRAW,
+    HWND_TOPMOST, SWP_NOACTIVATE, SW_HIDE, SW_SHOWNOACTIVATE, WM_DESTROY, WM_ERASEBKGND, WM_HOTKEY,
+    WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_PAINT,
+    WM_SETCURSOR, WM_TIMER, WM_USER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 
 use crate::floating_ui::{
     apply_cursor, apply_rounded_window_region, begin_window_drag, blit_surface_with_texts,
     compute_floating_bar_pos, compute_popover_placement, draw_toolbar_button_bg,
-    draw_toolbar_divider, draw_toolbar_shell, mouse_point, render_popover_menu_layered,
-    toolbar_icon_color, track_mouse_leave, window_scale_factor, CursorKind, FloatingTooltip,
-    GlobalEscGuard, HollowFrameWindow, PopoverMenuSpec, PopoverPlacement, WM_MOUSELEAVE,
+    draw_toolbar_divider, draw_toolbar_shell, monitor_work_area_for_rect, mouse_point,
+    render_popover_menu_layered, toolbar_icon_color, track_mouse_leave, window_scale_factor,
+    CursorKind, FloatingTooltip, GlobalEscGuard, HollowFrameWindow, PopoverMenuSpec,
+    PopoverPlacement, WM_MOUSELEAVE,
 };
 use crate::icons::{
     draw_autoscroll_icon, draw_chevron_icon, draw_horizontal_resize_icon, draw_vertical_resize_icon,
@@ -33,10 +37,7 @@ use crate::pin;
 use crate::render::{draw_toolbar_icon, Surface};
 use crate::session::ToolbarAction;
 use crate::text::{FontSet, TextAlign, TextRun, TextStyle};
-use crate::theme::{
-    ToolbarTheme, ACCENT, SUCCESS_GREEN, TEXT_MUTED, TOOLBAR_ACTIVE, TOOLBAR_BORDER, TOOLBAR_HOVER,
-    TOOLBAR_ICON,
-};
+use crate::theme::{self, ToolbarTheme};
 
 const STITCH_BAR_CLASS: windows::core::PCWSTR = w!("RustPin.StitchBarWindow");
 const STITCH_PREVIEW_CLASS: windows::core::PCWSTR = w!("RustPin.StitchPreviewWindow");
@@ -47,8 +48,9 @@ const DIRECTION_OPTIONS: [StitchDirection; 2] =
 const DIRECTION_MENU_ITEMS: [&str; 2] = ["纵向（向下）", "横向（向右）"];
 const DIRECTION_POPUP_WIDTH_BASE: f32 = 136.0;
 
-const TIMER_CAPTURE: usize = 1;
 const TIMER_AUTO_SCROLL: usize = 2;
+const TIMER_ESC_FALLBACK: usize = 3;
+const WM_STITCH_TICK: u32 = WM_USER + 210;
 const HOTKEY_ESC_STITCH: i32 = 0x5101;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -179,6 +181,7 @@ struct PreviewMetrics {
     direction: StitchDirection,
     x: i32,
     y: i32,
+    min_top: i32,
     bottom_anchor: i32,
     width: i32,
     height: i32,
@@ -192,41 +195,46 @@ impl PreviewMetrics {
         direction: StitchDirection,
         scale: f32,
         bar_rect: PhysicalRect,
-        screen_w: i32,
-        screen_h: i32,
+        work_area: PhysicalRect,
     ) -> Self {
         let gap = (10.0 * scale).round() as i32;
+        let min_x = work_area.x + 8;
+        let min_y = work_area.y + 8;
+        let max_right = (work_area.right() - 8).max(min_x + 120);
+        let max_bottom = (work_area.bottom() - 8).max(min_y + 120);
+
         match direction {
             StitchDirection::Vertical => {
                 let width = (rect.width as f32 * 0.22)
                     .round()
                     .clamp(150.0 * scale, 220.0 * scale) as i32;
 
-                // 优先停靠在选区左侧底齐，左侧空间不足时自动切到右侧
-                let x = if rect.x - gap - width >= 8 {
+                // 优先停靠在选区左侧底齐，左侧空间不足时自动切到右侧（基于当前所在显示器工作区）
+                let x = if rect.x - gap - width >= min_x {
                     rect.x - gap - width
-                } else if rect.right() + gap + width + 8 <= screen_w {
+                } else if rect.right() + gap + width <= max_right {
                     rect.right() + gap
-                } else if rect.x > screen_w - rect.right() {
-                    8
+                } else if rect.x - work_area.x > work_area.right() - rect.right() {
+                    min_x
                 } else {
-                    (screen_w - width - 8).max(8)
+                    (max_right - width).max(min_x)
                 };
 
-                let bottom_anchor = rect.bottom().min(screen_h - 8);
+                let bottom_anchor = rect.bottom().min(max_bottom);
                 let max_height = (rect.height as i32)
-                    .min((bottom_anchor - 8).max(120))
+                    .min((bottom_anchor - min_y).max(120))
                     .max(120);
 
                 let init_h =
                     ((rect.height as u64 * width as u64) / rect.width.max(1) as u64) as i32;
                 let height = init_h.clamp((64.0 * scale).round() as i32, max_height);
-                let y = (bottom_anchor - height).max(8);
+                let y = (bottom_anchor - height).max(min_y);
 
                 Self {
                     direction,
                     x,
                     y,
+                    min_top: min_y,
                     bottom_anchor,
                     width,
                     height,
@@ -242,25 +250,23 @@ impl PreviewMetrics {
 
                 // 避开悬浮工具栏：默认停靠在选区正上方，空间不足或工具栏在上方时自动避让至下方
                 let y = if !bar_above {
-                    if rect.y - gap - height >= 8 {
+                    if rect.y - gap - height >= min_y {
                         rect.y - gap - height
-                    } else if bar_rect.bottom() + gap + height + 8 <= screen_h {
+                    } else if bar_rect.bottom() + gap + height <= max_bottom {
                         bar_rect.bottom() + gap
                     } else {
-                        8
+                        min_y
                     }
-                } else if rect.bottom() + gap + height + 8 <= screen_h {
+                } else if rect.bottom() + gap + height <= max_bottom {
                     rect.bottom() + gap
-                } else if bar_rect.y - gap - height >= 8 {
+                } else if bar_rect.y - gap - height >= min_y {
                     bar_rect.y - gap - height
                 } else {
-                    (screen_h - height - 8).max(8)
+                    (max_bottom - height).max(min_y)
                 };
 
-                let x = rect.x.clamp(8, (screen_w - 120 - 8).max(8));
-                let max_width = (rect.width as i32)
-                    .min((screen_w - x - 8).max(120))
-                    .max(120);
+                let x = rect.x.clamp(min_x, (max_right - 120).max(min_x));
+                let max_width = (rect.width as i32).min((max_right - x).max(120)).max(120);
                 let init_w =
                     ((rect.width as u64 * height as u64) / rect.height.max(1) as u64) as i32;
                 let width = init_w.clamp((80.0 * scale).round() as i32, max_width);
@@ -269,6 +275,7 @@ impl PreviewMetrics {
                     direction,
                     x,
                     y,
+                    min_top: min_y,
                     bottom_anchor: y + height,
                     width,
                     height,
@@ -285,7 +292,7 @@ impl PreviewMetrics {
                 let scaled_h =
                     ((total_h as u64 * self.width as u64) / total_w.max(1) as u64) as i32;
                 let height = scaled_h.clamp((64.0 * scale).round() as i32, self.max_height);
-                let top_y = (self.bottom_anchor - height).max(8);
+                let top_y = (self.bottom_anchor - height).max(self.min_top);
                 (self.x, top_y, self.width, height)
             }
             StitchDirection::Horizontal => {
@@ -302,6 +309,13 @@ impl PreviewMetrics {
     }
 }
 
+struct SharedStitchCore {
+    stitcher: ScrollStitcher,
+    direction: StitchDirection,
+    generation: u64,
+    stop: bool,
+}
+
 struct StitchSessionState {
     rect: PhysicalRect,
     frame: HollowFrameWindow,
@@ -316,7 +330,8 @@ struct StitchSessionState {
     bgra: Vec<u8>,
     preview_bgra: Vec<u8>,
     direction: StitchDirection,
-    stitcher: ScrollStitcher,
+    shared: Arc<(Mutex<SharedStitchCore>, Condvar)>,
+    worker_join: Option<JoinHandle<()>>,
     auto_scrolling: bool,
     scroll_anim_phase: f32,
     stale_ticks: u32,
@@ -338,6 +353,81 @@ pub fn is_active() -> bool {
     ACTIVE_STITCH.with(|slot| slot.borrow().is_some())
 }
 
+/// 应用退出时清理活动长截图会话并等待后台采集线程退出。
+pub fn close_for_exit() {
+    close_active_stitch();
+}
+
+fn run_stitch_worker(
+    rect: PhysicalRect,
+    bar_hwnd_raw: isize,
+    shared: Arc<(Mutex<SharedStitchCore>, Condvar)>,
+) {
+    let mut capturer = match GdiRegionCapturer::new(rect) {
+        Ok(c) => c,
+        Err(err) => {
+            error!("failed to create GdiRegionCapturer for stitch: {err}");
+            return;
+        }
+    };
+    let mut frame = CapturedFrame {
+        bounds: rect,
+        bgra: vec![0u8; (rect.width as usize) * (rect.height as usize) * 4],
+    };
+    let mut seen_gen = 0u64;
+    let interval = Duration::from_millis(100);
+    let (lock, cvar) = &*shared;
+
+    loop {
+        {
+            let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.stop {
+                break;
+            }
+            if guard.generation == seen_gen {
+                let (guard, _) = cvar
+                    .wait_timeout(guard, interval)
+                    .unwrap_or_else(|e| e.into_inner());
+                if guard.stop {
+                    break;
+                }
+            }
+        }
+
+        if capturer.capture_into(&mut frame, false).is_err() {
+            continue;
+        }
+
+        let appended = {
+            let mut core = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if core.stop {
+                break;
+            }
+            if core.generation != seen_gen {
+                seen_gen = core.generation;
+                core.stitcher = ScrollStitcher::with_direction(&frame, core.direction);
+                true
+            } else {
+                matches!(
+                    core.stitcher.add_frame(&frame),
+                    StitchUpdate::Appended { .. }
+                )
+            }
+        };
+
+        if bar_hwnd_raw != 0 {
+            unsafe {
+                let _ = PostMessageW(
+                    HWND(bar_hwnd_raw as *mut _),
+                    WM_STITCH_TICK,
+                    WPARAM(usize::from(appended)),
+                    LPARAM(0),
+                );
+            }
+        }
+    }
+}
+
 /// 启动长截图悬浮框、侧边实时缩略图预览窗与自绘白底圆角工具栏
 pub fn spawn_stitch_session(rect: PhysicalRect) -> Result<(), PlatformError> {
     close_active_stitch();
@@ -346,15 +436,14 @@ pub fn spawn_stitch_session(rect: PhysicalRect) -> Result<(), PlatformError> {
     let direction = StitchDirection::Vertical;
     let stitcher = ScrollStitcher::with_direction(&first_frame, direction);
 
-    let frame = HollowFrameWindow::new(rect, ACCENT)?;
+    let frame = HollowFrameWindow::new(rect, theme::current().accent)?;
     let scale = window_scale_factor(frame.hwnd());
     let layout = StitchBarLayout::compute(scale);
     let (bar_x, bar_y) = compute_floating_bar_pos(rect, layout.width, layout.m.bar_h, scale);
     let bar_rect = PhysicalRect::new(bar_x, bar_y, layout.width as u32, layout.m.bar_h as u32);
 
-    let screen_w = unsafe { GetSystemMetrics(SM_CXSCREEN) };
-    let screen_h = unsafe { GetSystemMetrics(SM_CYSCREEN) };
-    let preview = PreviewMetrics::compute(rect, direction, scale, bar_rect, screen_w, screen_h);
+    let work_area = monitor_work_area_for_rect(rect);
+    let preview = PreviewMetrics::compute(rect, direction, scale, bar_rect, work_area);
 
     let hinstance = unsafe { GetModuleHandleW(None)? };
     let bar_wc = WNDCLASSW {
@@ -442,10 +531,31 @@ pub fn spawn_stitch_session(rect: PhysicalRect) -> Result<(), PlatformError> {
     };
 
     let esc_guard = GlobalEscGuard::register(bar_hwnd, HOTKEY_ESC_STITCH);
+    if !esc_guard.is_hotkey_registered() {
+        unsafe {
+            SetTimer(bar_hwnd, TIMER_ESC_FALLBACK, 80, None);
+        }
+    }
     let tooltip = FloatingTooltip::new(scale)?;
     let bgra = vec![0u8; (layout.width as usize) * (layout.m.bar_h as usize) * 4];
     let preview_bgra = vec![0u8; preview.max_buffer_bytes()];
     let fonts = FontSet::new(scale);
+
+    let shared = Arc::new((
+        Mutex::new(SharedStitchCore {
+            stitcher,
+            direction,
+            generation: 0,
+            stop: false,
+        }),
+        Condvar::new(),
+    ));
+    let worker_shared = Arc::clone(&shared);
+    let bar_hwnd_raw = bar_hwnd.0 as isize;
+    let worker_join = thread::Builder::new()
+        .name("rustpin-stitch".into())
+        .spawn(move || run_stitch_worker(rect, bar_hwnd_raw, worker_shared))
+        .ok();
 
     ACTIVE_STITCH.with(|slot| {
         *slot.borrow_mut() = Some(StitchSessionState {
@@ -462,7 +572,8 @@ pub fn spawn_stitch_session(rect: PhysicalRect) -> Result<(), PlatformError> {
             bgra,
             preview_bgra,
             direction,
-            stitcher,
+            shared,
+            worker_join,
             auto_scrolling: false,
             scroll_anim_phase: 0.0,
             stale_ticks: 0,
@@ -477,7 +588,6 @@ pub fn spawn_stitch_session(rect: PhysicalRect) -> Result<(), PlatformError> {
     });
 
     unsafe {
-        SetTimer(bar_hwnd, TIMER_CAPTURE, 100, None);
         let _ = InvalidateRect(bar_hwnd, None, false);
         let _ = InvalidateRect(preview_hwnd, None, false);
     }
@@ -491,17 +601,46 @@ pub fn spawn_stitch_session(rect: PhysicalRect) -> Result<(), PlatformError> {
 }
 
 fn close_active_stitch() {
-    let old = ACTIVE_STITCH.with(|slot| slot.borrow_mut().take());
-    if let Some(state) = old {
-        unsafe {
-            let _ = KillTimer(state.bar_hwnd, TIMER_CAPTURE);
-            let _ = KillTimer(state.bar_hwnd, TIMER_AUTO_SCROLL);
-            let _ = DestroyWindow(state.popup_hwnd);
-            let _ = DestroyWindow(state.preview_hwnd);
-            let _ = DestroyWindow(state.bar_hwnd);
-        }
-        crate::memory::reclaim_after_transient_close();
+    let _ = close_active_stitch_inner(false);
+}
+
+fn take_snapshot_and_close() -> Option<CapturedFrame> {
+    close_active_stitch_inner(true)
+}
+
+fn close_active_stitch_inner(want_snapshot: bool) -> Option<CapturedFrame> {
+    let mut state = ACTIVE_STITCH.with(|slot| slot.borrow_mut().take())?;
+    {
+        let mut core = state.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        core.stop = true;
+        state.shared.1.notify_all();
     }
+    if let Some(handle) = state.worker_join.take() {
+        let _ = handle.join();
+    }
+    let snapshot = if want_snapshot {
+        Some(
+            state
+                .shared
+                .0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .stitcher
+                .snapshot(),
+        )
+    } else {
+        None
+    };
+    unsafe {
+        let _ = KillTimer(state.bar_hwnd, TIMER_AUTO_SCROLL);
+        let _ = KillTimer(state.bar_hwnd, TIMER_ESC_FALLBACK);
+        let _ = DestroyWindow(state.popup_hwnd);
+        let _ = DestroyWindow(state.preview_hwnd);
+        let _ = DestroyWindow(state.bar_hwnd);
+    }
+    drop(state);
+    crate::memory::reclaim_after_transient_close();
+    snapshot
 }
 
 fn direction_index(direction: StitchDirection) -> usize {
@@ -588,8 +727,11 @@ fn switch_stitch_direction(state: &mut StitchSessionState, new_dir: StitchDirect
     state.scroll_anim_phase = 0.0;
     state.direction = new_dir;
 
-    if let Ok(fresh) = capture_gdi(state.rect) {
-        state.stitcher = ScrollStitcher::with_direction(&fresh, new_dir);
+    {
+        let mut core = state.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        core.direction = new_dir;
+        core.generation = core.generation.wrapping_add(1);
+        state.shared.1.notify_all();
     }
 
     let mut bar_rc = RECT::default();
@@ -610,15 +752,13 @@ fn switch_stitch_direction(state: &mut StitchSessionState, new_dir: StitchDirect
             )
         }
     };
-    let screen_w = unsafe { GetSystemMetrics(SM_CXSCREEN) };
-    let screen_h = unsafe { GetSystemMetrics(SM_CYSCREEN) };
+    let work_area = monitor_work_area_for_rect(state.rect);
     state.preview = PreviewMetrics::compute(
         state.rect,
         new_dir,
         state.layout.m.scale,
         bar_rect,
-        screen_w,
-        screen_h,
+        work_area,
     );
     let min_bytes = state.preview.max_buffer_bytes();
     if state.preview_bgra.len() < min_bytes {
@@ -642,10 +782,6 @@ fn switch_stitch_direction(state: &mut StitchSessionState, new_dir: StitchDirect
         direction = new_dir.label(),
         "switched long screenshot direction"
     );
-}
-
-fn export_snapshot() -> Option<CapturedFrame> {
-    ACTIVE_STITCH.with(|slot| slot.borrow().as_ref().map(|s| s.stitcher.snapshot()))
 }
 
 /// 直接向选区中心下的目标窗口投递平滑滚轮消息（纵向 `WM_MOUSEWHEEL` / 横向 `WM_MOUSEHWHEEL`），
@@ -682,11 +818,13 @@ fn post_smooth_wheel_scroll(
 }
 
 fn sync_preview_window(state: &mut StitchSessionState) {
-    let (nx, ny, nw, nh) = state.preview.desired_rect(
-        state.stitcher.total_width(),
-        state.stitcher.total_height(),
-        state.layout.m.scale,
-    );
+    let (total_w, total_h) = {
+        let core = state.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        (core.stitcher.total_width(), core.stitcher.total_height())
+    };
+    let (nx, ny, nw, nh) = state
+        .preview
+        .desired_rect(total_w, total_h, state.layout.m.scale);
     if nx != state.preview.x
         || ny != state.preview.y
         || nw != state.preview.width
@@ -718,75 +856,82 @@ fn render_preview_window(state: &mut StitchSessionState, hdc: HDC) {
     let h = state.preview.height;
     let border = (2.0 * state.layout.m.scale).round().max(2.0) as i32;
 
-    let total_w = state.stitcher.total_width().max(1) as usize;
-    let total_h = state.stitcher.total_height().max(1) as usize;
-    let frame_w = state.stitcher.frame_width().max(1) as usize;
-    let frame_h = state.stitcher.frame_height().max(1) as usize;
-
-    let (src_axis_start, src_axis_len) = match state.direction {
-        StitchDirection::Vertical => {
-            let visible_src_h = ((h as u64 * total_w as u64) / w.max(1) as u64).max(1) as usize;
-            if total_h <= visible_src_h {
-                (0, total_h)
-            } else {
-                (total_h - visible_src_h, visible_src_h)
-            }
-        }
-        StitchDirection::Horizontal => {
-            let visible_src_w = ((w as u64 * total_h as u64) / h.max(1) as u64).max(1) as usize;
-            if total_w <= visible_src_w {
-                (0, total_w)
-            } else {
-                (total_w - visible_src_w, visible_src_w)
-            }
-        }
-    };
-
     let byte_len = (w as usize) * (h as usize) * 4;
     if state.preview_bgra.len() < byte_len {
         state.preview_bgra.resize(byte_len, 0);
     }
     let slice = &mut state.preview_bgra[..byte_len];
 
-    // 铺满纯画面缩略图（无标题栏、无白边）
-    state.stitcher.render_preview_into(
-        slice,
-        w as usize,
-        0,
-        0,
-        w as usize,
-        h as usize,
-        src_axis_start,
-        src_axis_len,
-    );
+    let (stitch_dir, frame_w, frame_h, src_axis_len) = {
+        let core = state.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        let stitcher = &core.stitcher;
+        let stitch_dir = stitcher.direction();
+        let total_w = stitcher.total_width().max(1) as usize;
+        let total_h = stitcher.total_height().max(1) as usize;
+        let frame_w = stitcher.frame_width().max(1) as usize;
+        let frame_h = stitcher.frame_height().max(1) as usize;
 
+        let (src_axis_start, src_axis_len) = match stitch_dir {
+            StitchDirection::Vertical => {
+                let visible_src_h = ((h as u64 * total_w as u64) / w.max(1) as u64).max(1) as usize;
+                if total_h <= visible_src_h {
+                    (0, total_h)
+                } else {
+                    (total_h - visible_src_h, visible_src_h)
+                }
+            }
+            StitchDirection::Horizontal => {
+                let visible_src_w = ((w as u64 * total_h as u64) / h.max(1) as u64).max(1) as usize;
+                if total_w <= visible_src_w {
+                    (0, total_w)
+                } else {
+                    (total_w - visible_src_w, visible_src_w)
+                }
+            }
+        };
+
+        // 铺满纯画面缩略图（无标题栏、无白边）
+        stitcher.render_preview_into(
+            slice,
+            w as usize,
+            0,
+            0,
+            w as usize,
+            h as usize,
+            src_axis_start,
+            src_axis_len,
+        );
+        (stitch_dir, frame_w, frame_h, src_axis_len)
+    };
+
+    let th = theme::current();
     {
         let mut surface = Surface::new(w as usize, h as usize, slice);
-        // 外围蓝色边框（已拼接区域）
-        surface.fill_rect(0, 0, w, border, ACCENT);
-        surface.fill_rect(0, h - border, w, border, ACCENT);
-        surface.fill_rect(0, 0, border, h, ACCENT);
-        surface.fill_rect(w - border, 0, border, h, ACCENT);
+        // 外围主题边框（已拼接区域）
+        surface.fill_rect(0, 0, w, border, th.accent);
+        surface.fill_rect(0, h - border, w, border, th.accent);
+        surface.fill_rect(0, 0, border, h, th.accent);
+        surface.fill_rect(w - border, 0, border, h, th.accent);
 
         // 当前可视采集区绿色高亮框（纵向位于底部，横向位于右侧）
-        match state.direction {
+        match stitch_dir {
             StitchDirection::Vertical => {
                 let cur_h = ((frame_h as u64 * h as u64) / src_axis_len.max(1) as u64)
                     .clamp(border as u64 * 4, h as u64) as i32;
                 let cur_y = (h - cur_h).max(0);
-                surface.fill_rect(0, cur_y, w, border, SUCCESS_GREEN);
-                surface.fill_rect(0, h - border, w, border, SUCCESS_GREEN);
-                surface.fill_rect(0, cur_y, border, cur_h, SUCCESS_GREEN);
-                surface.fill_rect(w - border, cur_y, border, cur_h, SUCCESS_GREEN);
+                surface.fill_rect(0, cur_y, w, border, th.success_green);
+                surface.fill_rect(0, h - border, w, border, th.success_green);
+                surface.fill_rect(0, cur_y, border, cur_h, th.success_green);
+                surface.fill_rect(w - border, cur_y, border, cur_h, th.success_green);
             }
             StitchDirection::Horizontal => {
                 let cur_w = ((frame_w as u64 * w as u64) / src_axis_len.max(1) as u64)
                     .clamp(border as u64 * 4, w as u64) as i32;
                 let cur_x = (w - cur_w).max(0);
-                surface.fill_rect(cur_x, 0, cur_w, border, SUCCESS_GREEN);
-                surface.fill_rect(cur_x, h - border, cur_w, border, SUCCESS_GREEN);
-                surface.fill_rect(cur_x, 0, border, h, SUCCESS_GREEN);
-                surface.fill_rect(w - border, 0, border, h, SUCCESS_GREEN);
+                surface.fill_rect(cur_x, 0, cur_w, border, th.success_green);
+                surface.fill_rect(cur_x, h - border, cur_w, border, th.success_green);
+                surface.fill_rect(cur_x, 0, border, h, th.success_green);
+                surface.fill_rect(w - border, 0, border, h, th.success_green);
             }
         }
     }
@@ -799,7 +944,12 @@ fn render_stitch_bar(state: &mut StitchSessionState, hdc: HDC) {
     let w = state.layout.width;
     let h = m.bar_h;
     let s = m.scale;
+    let th = theme::current();
     let horizontal = state.direction == StitchDirection::Horizontal;
+    let (total_w, total_h) = {
+        let core = state.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        (core.stitcher.total_width(), core.stitcher.total_height())
+    };
 
     let mut texts = Vec::with_capacity(4);
     {
@@ -807,11 +957,7 @@ fn render_stitch_bar(state: &mut StitchSessionState, hdc: HDC) {
         draw_toolbar_shell(&mut surface, w, h, state.layout.grip_rect, m);
 
         let cy = h as f32 * 0.5;
-        let size_text = format!(
-            "{} x {}",
-            state.stitcher.total_width(),
-            state.stitcher.total_height()
-        );
+        let size_text = format!("{total_w} x {total_h}");
         texts.push(TextRun {
             x: state.layout.size_rect.x,
             y: state.layout.size_rect.y,
@@ -820,14 +966,14 @@ fn render_stitch_bar(state: &mut StitchSessionState, hdc: HDC) {
             text: size_text,
             style: TextStyle::UiValue,
             align: TextAlign::Center,
-            color: TEXT_MUTED,
+            color: th.text_muted,
         });
 
         let ax = state.layout.arrow_cx;
         if horizontal {
-            draw_horizontal_resize_icon(&mut surface, ax, cy, s, TOOLBAR_ICON);
+            draw_horizontal_resize_icon(&mut surface, ax, cy, s, th.toolbar_icon);
         } else {
-            draw_vertical_resize_icon(&mut surface, ax, cy, s, TOOLBAR_ICON);
+            draw_vertical_resize_icon(&mut surface, ax, cy, s, th.toolbar_icon);
         }
 
         draw_toolbar_divider(&mut surface, state.layout.divider_x, h, s);
@@ -837,12 +983,12 @@ fn render_stitch_bar(state: &mut StitchSessionState, hdc: HDC) {
         let dir_active = state.popup_open;
         let dir_hovered = state.hovered == Some(StitchBtn::Direction);
         if dir_active {
-            surface.fill_rounded_rect(pill, pill_r, TOOLBAR_ACTIVE);
-            surface.stroke_rounded_rect(pill, pill_r, 1.0, ACCENT);
+            surface.fill_rounded_rect(pill, pill_r, th.toolbar_active);
+            surface.stroke_rounded_rect(pill, pill_r, 1.0, th.accent);
         } else {
-            surface.fill_rounded_rect(pill, pill_r, TOOLBAR_HOVER);
+            surface.fill_rounded_rect(pill, pill_r, th.toolbar_hover);
             if dir_hovered {
-                surface.stroke_rounded_rect(pill, pill_r, 1.0, TOOLBAR_BORDER);
+                surface.stroke_rounded_rect(pill, pill_r, 1.0, th.border);
             }
         }
         let dir_fg = toolbar_icon_color(dir_active, false);
@@ -1158,16 +1304,14 @@ unsafe extern "system" fn bar_wnd_proc(
                     });
                 }
                 Some(Ok(btn)) if btn.kind == StitchBtn::Pin => {
-                    if let Some(frame) = export_snapshot() {
-                        close_active_stitch();
+                    if let Some(frame) = take_snapshot_and_close() {
                         if let Err(err) = pin::spawn_pin_window(frame) {
                             error!("failed to pin stitched image: {err}");
                         }
                     }
                 }
                 Some(Ok(btn)) if btn.kind == StitchBtn::Save => {
-                    if let Some(frame) = export_snapshot() {
-                        close_active_stitch();
+                    if let Some(frame) = take_snapshot_and_close() {
                         match save_png_with_dialog(HWND::default(), &frame) {
                             Ok(Some(path)) => info!(?path, "saved stitched PNG"),
                             Ok(None) => {}
@@ -1176,8 +1320,7 @@ unsafe extern "system" fn bar_wnd_proc(
                     }
                 }
                 Some(Ok(btn)) if btn.kind == StitchBtn::Copy => {
-                    if let Some(frame) = export_snapshot() {
-                        close_active_stitch();
+                    if let Some(frame) = take_snapshot_and_close() {
                         if let Err(err) = write_image_to_clipboard(&frame) {
                             error!("failed to copy stitched image: {err}");
                         }
@@ -1194,34 +1337,35 @@ unsafe extern "system" fn bar_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_STITCH_TICK => {
+            let appended = wparam.0 != 0;
+            ACTIVE_STITCH.with(|slot| {
+                if let Some(state) = slot.borrow_mut().as_mut() {
+                    if appended {
+                        state.stale_ticks = 0;
+                        let _ = InvalidateRect(state.bar_hwnd, None, false);
+                        sync_preview_window(state);
+                    } else if state.auto_scrolling {
+                        state.stale_ticks += 1;
+                        // 连续约 1.2 秒未产生新内容，自动停止滚动避免空跑
+                        if state.stale_ticks >= 12 {
+                            state.auto_scrolling = false;
+                            let _ = KillTimer(state.bar_hwnd, TIMER_AUTO_SCROLL);
+                            let _ = InvalidateRect(state.bar_hwnd, None, false);
+                        }
+                    }
+                }
+            });
+            LRESULT(0)
+        }
         WM_TIMER => {
             let timer_id = wparam.0;
-            if timer_id == TIMER_CAPTURE {
+            if timer_id == TIMER_ESC_FALLBACK {
                 let mut should_close = false;
                 ACTIVE_STITCH.with(|slot| {
                     if let Some(state) = slot.borrow_mut().as_mut() {
                         if state.esc_guard.poll_fallback_pressed() {
                             should_close = true;
-                            return;
-                        }
-                        if let Ok(frame) = capture_gdi(state.rect) {
-                            match state.stitcher.add_frame(&frame) {
-                                StitchUpdate::Appended { .. } => {
-                                    state.stale_ticks = 0;
-                                    let _ = InvalidateRect(state.bar_hwnd, None, false);
-                                    sync_preview_window(state);
-                                }
-                                _ if state.auto_scrolling => {
-                                    state.stale_ticks += 1;
-                                    // 连续约 1.2 秒未产生新内容，自动停止滚动避免空跑
-                                    if state.stale_ticks >= 12 {
-                                        state.auto_scrolling = false;
-                                        let _ = KillTimer(state.bar_hwnd, TIMER_AUTO_SCROLL);
-                                        let _ = InvalidateRect(state.bar_hwnd, None, false);
-                                    }
-                                }
-                                _ => {}
-                            }
                         }
                     }
                 });
@@ -1265,8 +1409,9 @@ mod tests {
     fn preview_metrics_supports_vertical_and_horizontal_growth() {
         let rect = PhysicalRect::new(400, 300, 600, 400);
         let bar = PhysicalRect::new(450, 710, 460, 50);
+        let primary = PhysicalRect::new(0, 0, 1920, 1080);
 
-        let v = PreviewMetrics::compute(rect, StitchDirection::Vertical, 1.0, bar, 1920, 1080);
+        let v = PreviewMetrics::compute(rect, StitchDirection::Vertical, 1.0, bar, primary);
         assert!(v.x + v.width <= rect.x);
         let (_, y1, w1, h1) = v.desired_rect(600, 400, 1.0);
         let (_, y2, w2, h2) = v.desired_rect(600, 1200, 1.0);
@@ -1274,7 +1419,7 @@ mod tests {
         assert!(h2 > h1);
         assert!(y2 < y1);
 
-        let h = PreviewMetrics::compute(rect, StitchDirection::Horizontal, 1.0, bar, 1920, 1080);
+        let h = PreviewMetrics::compute(rect, StitchDirection::Horizontal, 1.0, bar, primary);
         assert!(h.y + h.height <= rect.y);
         let (hx1, hy1, hw1, hh1) = h.desired_rect(600, 400, 1.0);
         let (hx2, hy2, hw2, hh2) = h.desired_rect(1800, 400, 1.0);
@@ -1283,5 +1428,36 @@ mod tests {
         assert_eq!(hh1, hh2);
         assert!(hw2 > hw1);
         assert!(hw2 <= h.max_width);
+    }
+
+    #[test]
+    fn preview_metrics_stays_on_secondary_monitors() {
+        // 左侧/上方负坐标副屏
+        let left_mon = PhysicalRect::new(-1920, -1080, 1920, 1080);
+        let left_rect = PhysicalRect::new(-1600, -800, 600, 400);
+        let left_bar = PhysicalRect::new(-1460, -390, 460, 50);
+        let lv = PreviewMetrics::compute(
+            left_rect,
+            StitchDirection::Vertical,
+            1.0,
+            left_bar,
+            left_mon,
+        );
+        assert!(lv.x >= left_mon.x + 8 && lv.x + lv.width <= left_rect.x);
+        let (_, ly, _, _) = lv.desired_rect(600, 1600, 1.0);
+        assert!(ly >= left_mon.y + 8 && ly < 0);
+
+        // 右侧副屏
+        let right_mon = PhysicalRect::new(1920, 0, 1920, 1080);
+        let right_rect = PhysicalRect::new(1940, 200, 600, 400);
+        let right_bar = PhysicalRect::new(2080, 610, 460, 50);
+        let rv = PreviewMetrics::compute(
+            right_rect,
+            StitchDirection::Vertical,
+            1.0,
+            right_bar,
+            right_mon,
+        );
+        assert!(rv.x >= right_rect.right() && rv.x + rv.width <= right_mon.right() - 8);
     }
 }

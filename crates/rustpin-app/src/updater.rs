@@ -73,6 +73,7 @@ impl UpdateSource {
 /// 用户在设置中选择的更新源策略。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UpdateSourcePref {
+    Auto,
     Cnb,
     GitHub,
 }
@@ -82,12 +83,13 @@ impl UpdateSourcePref {
         match key {
             "cnb" => Self::Cnb,
             "github" => Self::GitHub,
-            _ => Self::Cnb,
+            _ => Self::Auto,
         }
     }
 
     fn sources(self) -> &'static [UpdateSource] {
         match self {
+            Self::Auto => &[UpdateSource::Cnb, UpdateSource::GitHub],
             Self::Cnb => &[UpdateSource::Cnb],
             Self::GitHub => &[UpdateSource::GitHub],
         }
@@ -146,8 +148,60 @@ pub fn parse_semver(tag: &str) -> Option<(u32, u32, u32)> {
     Some((major, minor, patch))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PreIdent {
+    Num(u64),
+    Text(String),
+}
+
+impl Ord for PreIdent {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        match (self, other) {
+            (Self::Num(a), Self::Num(b)) => a.cmp(b),
+            (Self::Num(_), Self::Text(_)) => std::cmp::Ordering::Less,
+            (Self::Text(_), Self::Num(_)) => std::cmp::Ordering::Greater,
+            (Self::Text(a), Self::Text(b)) => a.cmp(b),
+        }
+    }
+}
+
+impl PartialOrd for PreIdent {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct SemverFull {
+    core: (u32, u32, u32),
+    is_stable: bool,
+    pre: Vec<PreIdent>,
+}
+
+fn parse_semver_full(tag: &str) -> Option<SemverFull> {
+    let core_tuple = parse_semver(tag)?;
+    let cleaned = tag.trim().trim_start_matches(['v', 'V']);
+    let without_build = cleaned.split('+').next().unwrap_or(cleaned);
+    let pre = without_build.split_once('-').map(|(_, p)| p);
+    let is_stable = pre.is_none_or(|p| p.is_empty());
+    let pre_idents = pre
+        .unwrap_or("")
+        .split('.')
+        .filter(|s| !s.is_empty())
+        .map(|seg| match seg.parse::<u64>() {
+            Ok(n) => PreIdent::Num(n),
+            Err(_) => PreIdent::Text(seg.to_ascii_lowercase()),
+        })
+        .collect();
+    Some(SemverFull {
+        core: core_tuple,
+        is_stable,
+        pre: pre_idents,
+    })
+}
+
 pub fn is_newer_version(current: &str, latest: &str) -> bool {
-    match (parse_semver(current), parse_semver(latest)) {
+    match (parse_semver_full(current), parse_semver_full(latest)) {
         (Some(c), Some(l)) => l > c,
         _ => false,
     }
@@ -481,6 +535,7 @@ fn probe_github_latest() -> ProbeOutcome {
 pub fn download_and_install(
     tag: &str,
     primary: UpdateSource,
+    pref: UpdateSourcePref,
     progress: &mut dyn FnMut(DownloadProgress),
 ) -> Result<(), String> {
     if !is_safe_tag(tag) {
@@ -489,7 +544,7 @@ pub fn download_and_install(
     if INSTALL_IN_PROGRESS.swap(true, Ordering::SeqCst) {
         return Err("已有更新任务正在进行".into());
     }
-    let result = download_and_install_inner(tag, primary, progress);
+    let result = download_and_install_inner(tag, primary, pref, progress);
     if result.is_err() {
         INSTALL_IN_PROGRESS.store(false, Ordering::SeqCst);
     }
@@ -499,14 +554,35 @@ pub fn download_and_install(
 fn download_and_install_inner(
     tag: &str,
     primary: UpdateSource,
+    pref: UpdateSourcePref,
     progress: &mut dyn FnMut(DownloadProgress),
 ) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| format!("无法定位当前程序路径 ({e})"))?;
     let staged = sibling_path(&exe, "new")?;
 
-    if let Err(err) = download_verified(primary, tag, &staged, progress) {
-        let _ = fs::remove_file(&staged);
-        return Err(format!("{}: {err}", primary.label()));
+    let mut candidates = vec![primary];
+    for &src in pref.sources() {
+        if src != primary {
+            candidates.push(src);
+        }
+    }
+
+    let mut errors = Vec::new();
+    let mut downloaded = false;
+    for source in candidates {
+        match download_verified(source, tag, &staged, progress) {
+            Ok(()) => {
+                downloaded = true;
+                break;
+            }
+            Err(err) => {
+                let _ = fs::remove_file(&staged);
+                errors.push(format!("{}: {err}", source.label()));
+            }
+        }
+    }
+    if !downloaded {
+        return Err(errors.join("；"));
     }
 
     install_staged(&exe, &staged)
@@ -576,6 +652,8 @@ try {{
     Remove-Item -LiteralPath $exe -Force -ErrorAction SilentlyContinue
     Move-Item -LiteralPath $old -Destination $exe -Force
     Start-Process -FilePath $exe -WorkingDirectory (Split-Path -Parent $exe) -WindowStyle Hidden
+  }} else {{
+    Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue
   }}
   throw
 }} finally {{ Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue }}
@@ -795,7 +873,7 @@ fn https_get(
         let body = if !follow_redirects && redirected {
             String::new()
         } else {
-            read_response_body(opened.req.0)
+            read_response_body(opened.req.0)?
         };
         Ok(HttpResponse {
             status: opened.status,
@@ -939,18 +1017,22 @@ unsafe fn query_header_string(req: *mut c_void, info_level: u32) -> Option<Strin
     None
 }
 
-unsafe fn read_response_body(req: *mut c_void) -> String {
+unsafe fn read_response_body(req: *mut c_void) -> Result<String, String> {
     let mut body = Vec::new();
     loop {
         let mut avail: u32 = 0;
-        if WinHttpQueryDataAvailable(req, &mut avail).is_err() || avail == 0 {
+        if WinHttpQueryDataAvailable(req, &mut avail).is_err() {
+            return Err("读取响应数据失败".into());
+        }
+        if avail == 0 {
             break;
         }
         let mut chunk = vec![0u8; avail as usize];
         let mut read: u32 = 0;
-        if WinHttpReadData(req, chunk.as_mut_ptr() as *mut c_void, avail, &mut read).is_err()
-            || read == 0
-        {
+        if WinHttpReadData(req, chunk.as_mut_ptr() as *mut c_void, avail, &mut read).is_err() {
+            return Err("读取响应内容中断".into());
+        }
+        if read == 0 {
             break;
         }
         body.extend_from_slice(&chunk[..read as usize]);
@@ -958,7 +1040,7 @@ unsafe fn read_response_body(req: *mut c_void) -> String {
             break;
         }
     }
-    String::from_utf8_lossy(&body).into_owned()
+    Ok(String::from_utf8_lossy(&body).into_owned())
 }
 
 #[cfg(test)]
@@ -973,6 +1055,9 @@ mod tests {
         assert!(is_newer_version("0.1.0", "v0.2.0"));
         assert!(!is_newer_version("0.1.0", "v0.1.0"));
         assert!(!is_newer_version("0.2.0", "v0.1.9"));
+        assert!(is_newer_version("0.3.0-rc1", "v0.3.0"));
+        assert!(is_newer_version("0.3.0-rc.1", "0.3.0-rc.2"));
+        assert!(!is_newer_version("0.3.0", "0.3.0-rc1"));
     }
 
     #[test]
@@ -1063,7 +1148,11 @@ mod tests {
 
     #[test]
     fn source_pref_ordering() {
-        assert_eq!(UpdateSourcePref::from_key("auto"), UpdateSourcePref::Cnb);
+        assert_eq!(UpdateSourcePref::from_key("auto"), UpdateSourcePref::Auto);
+        assert_eq!(
+            UpdateSourcePref::from_key("auto").sources(),
+            &[UpdateSource::Cnb, UpdateSource::GitHub]
+        );
         assert_eq!(
             UpdateSourcePref::from_key("github").sources(),
             &[UpdateSource::GitHub]
@@ -1072,7 +1161,7 @@ mod tests {
             UpdateSourcePref::from_key("cnb").sources(),
             &[UpdateSource::Cnb]
         );
-        assert_eq!(UpdateSourcePref::from_key("bogus"), UpdateSourcePref::Cnb);
+        assert_eq!(UpdateSourcePref::from_key("bogus"), UpdateSourcePref::Auto);
     }
 
     #[test]

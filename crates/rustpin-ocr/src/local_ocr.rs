@@ -226,12 +226,12 @@ impl OcrEngine for LocalOcrEngine {
             .as_ref()
             .is_some_and(|p| is_runnable_cli(p));
         let has_native = self.native_launch_spec().is_some();
-        let has_exe = self
+        let has_standalone_exe = self
             .config
             .ocr_exe_path
             .as_ref()
-            .is_some_and(|p| is_runnable_cli(p));
-        has_bridge || has_native || has_exe
+            .is_some_and(|p| is_standalone_cli(p));
+        has_bridge || has_native || has_standalone_exe
     }
 
     fn recognize(&self, frame: &CapturedFrame) -> Result<OcrResult, OcrError> {
@@ -273,7 +273,7 @@ impl OcrEngine for LocalOcrEngine {
             .config
             .ocr_exe_path
             .as_ref()
-            .filter(|p| is_runnable_cli(p))
+            .filter(|p| is_standalone_cli(p))
         {
             let mut cmd = Command::new(exe);
             cmd.arg(&temp_png);
@@ -283,7 +283,8 @@ impl OcrEngine for LocalOcrEngine {
             run_cli_ocr(cmd, "本地 OCR 组件")
         } else {
             Err(OcrError::NotConfigured(
-                "未找到可用的本地 OCR 直连组件或可执行文件".into(),
+                "未找到可用的本地 OCR 直连组件或可执行文件（MMMojo 组件需同时填写有效运行库目录）"
+                    .into(),
             ))
         };
 
@@ -436,4 +437,44 @@ fn is_runnable_cli(path: &Path) -> bool {
                 || ext.eq_ignore_ascii_case("bat")
                 || ext.eq_ignore_ascii_case("cmd")
         })
+}
+
+fn is_mmmojo_component(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("wechatocr") || lower.starts_with("wxocr")
+}
+
+fn is_standalone_cli(path: &Path) -> bool {
+    is_runnable_cli(path) && !is_mmmojo_component(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mmmojo_exe_without_runtime_dir_is_not_treated_as_standalone_cli() {
+        let dir = std::env::temp_dir().join(format!(
+            "rustpin_local_ocr_test_{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let fake_exe = dir.join("WeChatOCR.exe");
+        fs::write(&fake_exe, b"MZ").unwrap();
+
+        let engine = LocalOcrEngine::new(LocalOcrConfig {
+            ocr_exe_path: Some(fake_exe),
+            runtime_dir: None,
+            bridge_exe: None,
+        });
+        assert!(!engine.is_available());
+
+        let _ = fs::remove_dir_all(dir);
+    }
 }

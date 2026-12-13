@@ -135,11 +135,18 @@ impl AppController {
         let hotkeys_changed = self.config.hotkey_capture != next.hotkey_capture
             || self.config.hotkey_pin != next.hotkey_pin
             || self.config.hotkey_toggle_pins != next.hotkey_toggle_pins;
+        let theme_changed =
+            self.config.ui_theme != next.ui_theme || self.config.ui_accent != next.ui_accent;
+        theme::apply_theme(&next.ui_theme, &next.ui_accent);
         pin::apply_pin_preferences(
             &next.pin_card_style,
             &next.pin_double_click,
             next.pin_default_topmost,
         );
+        if theme_changed {
+            history_ui::refresh_theme_if_open();
+            translate_ui::refresh_theme_if_open();
+        }
         self.config = next;
         let warning = if hotkeys_changed {
             self.rebind_hotkeys()
@@ -159,11 +166,12 @@ impl AppController {
     }
 
     fn archive_capture(&mut self, frame: &CapturedFrame, kind: &str, auto_save: bool) {
-        if let Err(err) = self
+        match self
             .history
             .record_frame(frame, kind, self.config.history_limit)
         {
-            error!("failed to record capture history: {err}");
+            Ok(_) => history_ui::refresh_if_open(),
+            Err(err) => error!("failed to record capture history: {err}"),
         }
         if auto_save && self.config.auto_save {
             let dir = PathBuf::from(&self.config.save_dir);
@@ -232,7 +240,7 @@ impl AppController {
         }
     }
 
-    /// 打开贴图二次标注：将原分辨率贴图合成到桌面画布并预选中该区域，复用完整矢量标注工具栏。
+    /// 打开贴图二次标注：先隐藏原贴图再抓屏以避免缩放底图/阴影残影，将原分辨率贴图合成到桌面画布并预选该区域。
     fn start_pin_annotate(&mut self, pin_hwnd: HWND, pin_frame: CapturedFrame) {
         if self.overlay.is_some() {
             return;
@@ -241,9 +249,20 @@ impl AppController {
             Ok(m) if !m.is_empty() => m,
             _ => return,
         };
+        let hid_pin = pin::hide_pin_if_visible(pin_hwnd);
+        if hid_pin {
+            unsafe {
+                if windows::Win32::Graphics::Dwm::DwmFlush().is_err() {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+            }
+        }
         let mut snapshot = match capture_desktop(&monitors) {
             Ok(frame) => frame,
             Err(err) => {
+                if hid_pin {
+                    pin::show_pin_if_alive(pin_hwnd);
+                }
                 error!("desktop capture failed for pin annotate: {err}");
                 return;
             }
@@ -268,7 +287,12 @@ impl AppController {
                 self.overlay = Some(overlay);
                 info!("opened vector annotation editor for pinned image");
             }
-            Err(err) => error!("failed to open pin annotation overlay: {err}"),
+            Err(err) => {
+                if hid_pin {
+                    pin::show_pin_if_alive(pin_hwnd);
+                }
+                error!("failed to open pin annotation overlay: {err}");
+            }
         }
     }
 
@@ -287,7 +311,15 @@ impl AppController {
             }
         }
         if let Some(outcome) = outcome {
+            let is_pin_outcome = matches!(outcome, CaptureOutcome::PinImage(_));
             self.handle_capture_outcome(&snapshot, outcome, editing_pin);
+            if !is_pin_outcome {
+                if let Some(pin_hwnd) = editing_pin {
+                    pin::show_pin_if_alive(pin_hwnd);
+                }
+            }
+        } else if let Some(pin_hwnd) = editing_pin {
+            pin::show_pin_if_alive(pin_hwnd);
         }
         drop(snapshot);
         memory::reclaim_with_overlay_state(false);
@@ -344,6 +376,9 @@ impl AppController {
             CaptureOutcome::PinImage(rect) => {
                 self.remember_selection(rect);
                 let Some(cropped) = snapshot.crop_global(rect) else {
+                    if let Some(pin_hwnd) = editing_pin {
+                        pin::show_pin_if_alive(pin_hwnd);
+                    }
                     return;
                 };
                 self.archive_capture(&cropped, "贴图", true);
@@ -387,11 +422,26 @@ impl AppController {
     }
 }
 
+fn acquire_single_instance(after_update: bool) -> Result<SingleInstance, PlatformError> {
+    let attempts = if after_update { 50 } else { 1 };
+    for idx in 0..attempts {
+        match SingleInstance::acquire() {
+            Ok(lock) => return Ok(lock),
+            Err(PlatformError::AlreadyRunning) if idx + 1 < attempts => {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(PlatformError::AlreadyRunning)
+}
+
 fn main() {
     logging::init_logging();
     enable_per_monitor_v2();
 
-    let _instance = match SingleInstance::acquire() {
+    let after_update = std::env::args().any(|a| a == updater::AFTER_UPDATE_ARG);
+    let _instance = match acquire_single_instance(after_update) {
         Ok(lock) => lock,
         Err(PlatformError::AlreadyRunning) => {
             warn!("RustPin is already running");
@@ -440,6 +490,7 @@ fn run_app() -> Result<(), PlatformError> {
     };
 
     let config = AppConfig::load();
+    theme::apply_theme(&config.ui_theme, &config.ui_accent);
     pin::apply_pin_preferences(
         &config.pin_card_style,
         &config.pin_double_click,
@@ -496,6 +547,11 @@ fn run_app() -> Result<(), PlatformError> {
         drop(Box::from_raw(controller_ptr));
     }
 
+    pin::set_controller_hwnd(HWND::default());
+    record_ui::set_controller_hwnd(HWND::default());
+    stitch_ui::close_for_exit();
+    record_ui::shutdown_and_wait();
+
     Ok(())
 }
 
@@ -545,7 +601,12 @@ unsafe extern "system" fn controller_wnd_proc(
         record_ui::WM_RECORD_FINISHED => {
             if lparam.0 != 0 {
                 let notice = Box::from_raw(lparam.0 as *mut record_ui::RecordFinishNotice);
-                toast::show_toast(notice.title, notice.subtitle, notice.saved_path);
+                toast::show_toast(
+                    notice.title,
+                    notice.subtitle,
+                    notice.saved_path,
+                    notice.is_error,
+                );
                 memory::reclaim_after_transient_close();
             }
             LRESULT(0)
@@ -626,6 +687,10 @@ unsafe extern "system" fn controller_wnd_proc(
                 CMD_EXIT => PostQuitMessage(0),
                 _ => {}
             }
+            LRESULT(0)
+        }
+        x if x == windows::Win32::UI::WindowsAndMessaging::WM_CLOSE => {
+            PostQuitMessage(0);
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),

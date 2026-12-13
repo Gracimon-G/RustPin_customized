@@ -123,6 +123,7 @@ struct SharedState {
     outcome: Option<CaptureOutcome>,
     snap_cancel: Arc<AtomicBool>,
     pending_elements: Arc<Mutex<Option<Vec<Vec<PhysicalRect>>>>>,
+    shift_tap_eligible: bool,
 }
 
 impl SharedState {
@@ -250,6 +251,7 @@ impl ActiveOverlay {
             outcome: None,
             snap_cancel: Arc::clone(&snap_cancel),
             pending_elements: Arc::clone(&pending_elements),
+            shift_tap_eligible: false,
         }));
 
         let mut ctx_vec = Vec::with_capacity(monitors.len());
@@ -573,6 +575,7 @@ unsafe extern "system" fn overlay_wnd_proc(
         WM_LBUTTONDOWN => {
             let pt = lparam_to_global(ctx, lparam);
             let mut shared = ctx.shared.borrow_mut();
+            shared.shift_tap_eligible = false;
             shared.session.shift_down = GetKeyState(VK_SHIFT.0 as i32) < 0;
             if shared.session.color_picker.is_some() {
                 if shared.session.color_picker_left_down(pt) {
@@ -654,6 +657,7 @@ unsafe extern "system" fn overlay_wnd_proc(
         }
         WM_RBUTTONUP => {
             let mut shared = ctx.shared.borrow_mut();
+            shared.shift_tap_eligible = false;
             if let Some(outcome) = shared.session.on_right_click() {
                 shared.finish(outcome);
             } else {
@@ -724,22 +728,35 @@ unsafe extern "system" fn overlay_wnd_proc(
             LRESULT(0)
         }
         WM_HOTKEY if wparam.0 == HOTKEY_ESC_OVERLAY as usize => {
-            handle_key_down(ctx, VK_ESCAPE.0);
+            handle_key_down(ctx, VK_ESCAPE.0, false);
             LRESULT(0)
         }
         WM_KEYDOWN => {
-            handle_key_down(ctx, wparam.0 as u16);
+            let is_repeat = (lparam.0 & (1 << 30)) != 0;
+            handle_key_down(ctx, wparam.0 as u16, is_repeat);
             LRESULT(0)
         }
         WM_KEYUP if wparam.0 as u16 == VK_SHIFT.0 => {
             let mut shared = ctx.shared.borrow_mut();
+            let was_tap = shared.shift_tap_eligible;
+            shared.shift_tap_eligible = false;
+            let mut redraw = false;
             if shared.session.shift_down {
                 shared.session.shift_down = false;
                 if shared.session.canvas.is_drawing_polyline() {
                     let pt = shared.session.cursor;
                     shared.session.on_mouse_move(pt);
-                    shared.invalidate_all();
+                    redraw = true;
                 }
+            }
+            let can_toggle = shared.session.is_color_picker_eyedropper()
+                || (shared.session.color_picker.is_none() && shared.session.show_magnifier());
+            if was_tap && can_toggle {
+                shared.session.toggle_color_format();
+                redraw = true;
+            }
+            if redraw {
+                shared.invalidate_all();
             }
             LRESULT(0)
         }
@@ -747,22 +764,25 @@ unsafe extern "system" fn overlay_wnd_proc(
     }
 }
 
-fn handle_key_down(ctx: &WindowCtx, vk: u16) {
+fn handle_key_down(ctx: &WindowCtx, vk: u16, is_repeat: bool) {
     let ctrl_down = unsafe { GetKeyState(VK_CONTROL.0 as i32) < 0 };
     let shift_down = unsafe { GetKeyState(VK_SHIFT.0 as i32) < 0 };
     let mut shared = ctx.shared.borrow_mut();
     shared.session.shift_down = shift_down;
+    if vk != VK_SHIFT.0 || is_repeat || ctrl_down {
+        shared.shift_tap_eligible = false;
+    } else {
+        shared.shift_tap_eligible = shared.session.is_color_picker_eyedropper()
+            || (shared.session.color_picker.is_none() && shared.session.show_magnifier());
+    }
 
-    // 调色板弹窗打开时优先拦截键盘输入（吸管模式仅放行 Esc 与 Shift 切换颜色格式）。
+    // 调色板弹窗打开时优先拦截键盘输入（吸管模式仅放行 Esc 与 Shift 抬起切换颜色格式）。
     if shared.session.color_picker.is_some() {
         if shared.session.is_color_picker_eyedropper() {
             if vk == VK_ESCAPE.0 {
                 if let Some(picker) = shared.session.color_picker.as_mut() {
                     picker.eyedropper_active = false;
                 }
-                shared.invalidate_all();
-            } else if vk == VK_SHIFT.0 {
-                shared.session.toggle_color_format();
                 shared.invalidate_all();
             }
             return;
@@ -929,8 +949,11 @@ fn handle_key_down(ctx: &WindowCtx, vk: u16) {
             }
         }
         x if x == VK_SHIFT.0 => {
-            shared.session.toggle_color_format();
-            shared.invalidate_all();
+            if !is_repeat && shared.session.canvas.is_drawing_polyline() {
+                let pt = shared.session.cursor;
+                shared.session.on_mouse_move(pt);
+                shared.invalidate_all();
+            }
         }
         x if x == b'C' as u16 => {
             if ctrl_down {

@@ -1,6 +1,6 @@
 use std::cell::RefCell;
 
-use rustpin_core::{CapturedFrame, PhysicalPoint, PhysicalRect, Rgba};
+use rustpin_core::{CapturedFrame, PhysicalPoint, PhysicalRect};
 use rustpin_platform::{save_png_with_dialog, write_image_to_clipboard, PlatformError};
 use tracing::error;
 use windows::core::w;
@@ -24,10 +24,7 @@ use crate::history::HistoryStore;
 use crate::pin;
 use crate::render::Surface;
 use crate::text::{FontSet, TextAlign, TextRun, TextStyle};
-use crate::theme::{
-    PanelTheme, ACCENT, PANEL_CANVAS_BG, SUCCESS_SOFT, SUCCESS_TEXT, TEXT_HINT, TOOLBAR_ACTIVE,
-    TOOLBAR_BORDER, TOOLBAR_HOVER, TOOLBAR_ICON, WHITE,
-};
+use crate::theme::{self, PanelTheme};
 
 const HISTORY_CLASS: windows::core::PCWSTR = w!("RustPin.HistoryWindow");
 
@@ -79,6 +76,21 @@ thread_local! {
 /// 当前历史记录窗口是否处于打开状态。
 pub fn is_open() -> bool {
     HISTORY_WIN.with(|slot| slot.borrow().is_some())
+}
+
+/// 若历史记录窗口正处于打开状态，重新加载磁盘索引并刷新视图。
+pub fn refresh_if_open() {
+    let hwnd = HISTORY_WIN.with(|slot| {
+        let mut borrow = slot.borrow_mut();
+        let st = borrow.as_mut()?;
+        reload_store_and_thumbs(st);
+        Some(st.hwnd)
+    });
+    if let Some(hwnd) = hwnd {
+        unsafe {
+            let _ = InvalidateRect(hwnd, None, false);
+        }
+    }
 }
 
 fn build_thumbnail(frame: &CapturedFrame, max_w: usize, max_h: usize) -> ThumbImage {
@@ -281,9 +293,10 @@ fn render_history(st: &mut HistoryWinState, hdc: HDC) {
     let card_h = thumb_stage_h + card_meta_h;
     let mut thumb_blits: Vec<(usize, i32, i32)> = Vec::new();
 
+    let th = theme::current();
     {
         let mut surface = Surface::new(w as usize, h as usize, &mut st.bgra);
-        surface.fill_rect(0, 0, w, h, PANEL_CANVAS_BG);
+        surface.fill_rect(0, 0, w, h, th.canvas_bg);
 
         let entries = st.store.entries();
         if entries.is_empty() {
@@ -302,7 +315,7 @@ fn render_history(st: &mut HistoryWinState, hdc: HDC) {
                 text: "暂无截图历史记录（按 F1 完成复制、保存或贴图后会自动归档）".into(),
                 style: TextStyle::UiBody,
                 align: TextAlign::Center,
-                color: TEXT_HINT,
+                color: th.text_hint,
             });
             st.max_scroll = 0;
         } else {
@@ -324,7 +337,7 @@ fn render_history(st: &mut HistoryWinState, hdc: HDC) {
                 let card_rc = PhysicalRect::new(cx, cy, card_w as u32, card_h as u32);
                 let is_sel = st.selected == Some(i);
                 let is_hov = st.hovered == Some(HistoryControl::Card(i));
-                surface.fill_rounded_rect(card_rc, 10.0 * s, WHITE);
+                surface.fill_rounded_rect(card_rc, 10.0 * s, th.surface);
 
                 let stage_pad = (8.0 * s).round() as i32;
                 let stage_rc = PhysicalRect::new(
@@ -333,7 +346,7 @@ fn render_history(st: &mut HistoryWinState, hdc: HDC) {
                     (card_w - stage_pad * 2).max(40) as u32,
                     (thumb_stage_h - stage_pad).max(40) as u32,
                 );
-                surface.fill_rounded_rect(stage_rc, 7.0 * s, TOOLBAR_HOVER);
+                surface.fill_rounded_rect(stage_rc, 7.0 * s, th.toolbar_hover);
 
                 if let Some(Some(thumb)) = st.thumbs.get(i) {
                     let tx = stage_rc.x + (stage_rc.width as i32 - thumb.w as i32) / 2;
@@ -342,11 +355,11 @@ fn render_history(st: &mut HistoryWinState, hdc: HDC) {
                 }
 
                 let border_c = if is_sel {
-                    ACCENT
+                    th.accent
                 } else if is_hov {
-                    Rgba::new(0x9E, 0xC2, 0xF5, 0xFF)
+                    th.card_hover_border
                 } else {
-                    TOOLBAR_BORDER
+                    th.border
                 };
                 surface.stroke_rounded_rect(
                     card_rc,
@@ -365,7 +378,7 @@ fn render_history(st: &mut HistoryWinState, hdc: HDC) {
                     badge_w as u32,
                     badge_h as u32,
                 );
-                surface.fill_rounded_rect(badge_rc, 5.0 * s, TOOLBAR_ACTIVE);
+                surface.fill_rounded_rect(badge_rc, 5.0 * s, th.toolbar_active);
                 if meta_y >= header_h && meta_y + card_meta_h <= h - footer_h {
                     texts.push(TextRun {
                         x: badge_rc.x,
@@ -375,7 +388,7 @@ fn render_history(st: &mut HistoryWinState, hdc: HDC) {
                         text: entry.kind.clone(),
                         style: TextStyle::UiCaption,
                         align: TextAlign::Center,
-                        color: ACCENT,
+                        color: th.accent,
                     });
                     texts.push(TextRun {
                         x: badge_rc.right() + (8.0 * s).round() as i32,
@@ -389,7 +402,7 @@ fn render_history(st: &mut HistoryWinState, hdc: HDC) {
                         text: format!("{} × {}", entry.width, entry.height),
                         style: TextStyle::UiSemibold,
                         align: TextAlign::LeftEllipsis,
-                        color: TOOLBAR_ICON,
+                        color: th.toolbar_icon,
                     });
                 }
 
@@ -429,8 +442,8 @@ fn render_history(st: &mut HistoryWinState, hdc: HDC) {
         let mut surface = Surface::new(w as usize, h as usize, &mut st.bgra);
 
         // 顶栏
-        surface.fill_rect(0, 0, w, header_h, WHITE);
-        surface.fill_rect(0, header_h - 1, w, 1, TOOLBAR_BORDER);
+        surface.fill_rect(0, 0, w, header_h, th.surface);
+        surface.fill_rect(0, header_h - 1, w, 1, th.border);
         texts.push(TextRun {
             x: pad,
             y: 0,
@@ -439,7 +452,7 @@ fn render_history(st: &mut HistoryWinState, hdc: HDC) {
             text: "截图历史".into(),
             style: TextStyle::UiTitle,
             align: TextAlign::Left,
-            color: TOOLBAR_ICON,
+            color: th.toolbar_icon,
         });
 
         let count_text = format!("共 {} 条", st.store.entries().len());
@@ -451,7 +464,7 @@ fn render_history(st: &mut HistoryWinState, hdc: HDC) {
             cnt_w as u32,
             cnt_h as u32,
         );
-        surface.fill_rounded_rect(cnt_rc, cnt_h as f32 * 0.5, TOOLBAR_HOVER);
+        surface.fill_rounded_rect(cnt_rc, cnt_h as f32 * 0.5, th.toolbar_hover);
         texts.push(TextRun {
             x: cnt_rc.x,
             y: cnt_rc.y,
@@ -460,28 +473,28 @@ fn render_history(st: &mut HistoryWinState, hdc: HDC) {
             text: count_text,
             style: TextStyle::UiCaption,
             align: TextAlign::Center,
-            color: TEXT_HINT,
+            color: th.text_hint,
         });
 
         if let Some(toast) = st.toast {
             let tw = (138.0 * s).round() as i32;
-            let th = (24.0 * s).round() as i32;
+            let toast_h = (24.0 * s).round() as i32;
             let tr = PhysicalRect::new(
                 cnt_rc.right() + (12.0 * s).round() as i32,
-                (header_h - th) / 2,
+                (header_h - toast_h) / 2,
                 tw as u32,
-                th as u32,
+                toast_h as u32,
             );
-            surface.fill_rounded_rect(tr, th as f32 * 0.5, SUCCESS_SOFT);
+            surface.fill_rounded_rect(tr, toast_h as f32 * 0.5, th.success_soft);
             texts.push(TextRun {
                 x: tr.x,
                 y: tr.y,
                 width: tw,
-                height: th,
+                height: toast_h,
                 text: format!("✓ {toast}"),
                 style: TextStyle::UiCaption,
                 align: TextAlign::Center,
-                color: SUCCESS_TEXT,
+                color: th.success_text,
             });
         }
 
@@ -507,14 +520,15 @@ fn render_history(st: &mut HistoryWinState, hdc: HDC) {
             pt,
             &mut texts,
         );
+        let is_empty = st.store.entries().is_empty();
         draw_modern_button(
             &mut surface,
             clear_rc,
             "清空全部",
             ButtonStyle {
                 variant: ButtonVariant::Danger,
-                hovered: st.hovered == Some(HistoryControl::ClearAll),
-                disabled: st.store.entries().is_empty(),
+                hovered: !is_empty && st.hovered == Some(HistoryControl::ClearAll),
+                disabled: is_empty,
             },
             pt,
             &mut texts,
@@ -523,15 +537,17 @@ fn render_history(st: &mut HistoryWinState, hdc: HDC) {
             id: HistoryControl::Refresh,
             rect: ref_rc,
         });
-        st.hits.push(HistoryHit {
-            id: HistoryControl::ClearAll,
-            rect: clear_rc,
-        });
+        if !is_empty {
+            st.hits.push(HistoryHit {
+                id: HistoryControl::ClearAll,
+                rect: clear_rc,
+            });
+        }
 
         // 底栏
         let fy = h - footer_h;
-        surface.fill_rect(0, fy, w, footer_h, WHITE);
-        surface.fill_rect(0, fy, w, 1, TOOLBAR_BORDER);
+        surface.fill_rect(0, fy, w, footer_h, th.surface);
+        surface.fill_rect(0, fy, w, 1, th.border);
 
         let has_sel = st.selected.is_some_and(|i| i < st.store.entries().len());
         let info_str = if let Some(entry) = st.selected.and_then(|i| st.store.entries().get(i)) {
@@ -574,7 +590,7 @@ fn render_history(st: &mut HistoryWinState, hdc: HDC) {
             text: info_str,
             style: TextStyle::UiCaption,
             align: TextAlign::LeftEllipsis,
-            color: TEXT_HINT,
+            color: th.text_hint,
         });
 
         draw_modern_button(
@@ -583,7 +599,7 @@ fn render_history(st: &mut HistoryWinState, hdc: HDC) {
             "重新贴图",
             ButtonStyle {
                 variant: ButtonVariant::Primary,
-                hovered: st.hovered == Some(HistoryControl::Pin),
+                hovered: has_sel && st.hovered == Some(HistoryControl::Pin),
                 disabled: !has_sel,
             },
             pt,
@@ -595,7 +611,7 @@ fn render_history(st: &mut HistoryWinState, hdc: HDC) {
             "复制图片",
             ButtonStyle {
                 variant: ButtonVariant::Secondary,
-                hovered: st.hovered == Some(HistoryControl::Copy),
+                hovered: has_sel && st.hovered == Some(HistoryControl::Copy),
                 disabled: !has_sel,
             },
             pt,
@@ -607,7 +623,7 @@ fn render_history(st: &mut HistoryWinState, hdc: HDC) {
             "另存为 PNG",
             ButtonStyle {
                 variant: ButtonVariant::Secondary,
-                hovered: st.hovered == Some(HistoryControl::Save),
+                hovered: has_sel && st.hovered == Some(HistoryControl::Save),
                 disabled: !has_sel,
             },
             pt,
@@ -619,29 +635,31 @@ fn render_history(st: &mut HistoryWinState, hdc: HDC) {
             "删除",
             ButtonStyle {
                 variant: ButtonVariant::Danger,
-                hovered: st.hovered == Some(HistoryControl::Delete),
+                hovered: has_sel && st.hovered == Some(HistoryControl::Delete),
                 disabled: !has_sel,
             },
             pt,
             &mut texts,
         );
 
-        st.hits.push(HistoryHit {
-            id: HistoryControl::Pin,
-            rect: pin_rc,
-        });
-        st.hits.push(HistoryHit {
-            id: HistoryControl::Copy,
-            rect: copy_rc,
-        });
-        st.hits.push(HistoryHit {
-            id: HistoryControl::Save,
-            rect: save_rc,
-        });
-        st.hits.push(HistoryHit {
-            id: HistoryControl::Delete,
-            rect: del_rc,
-        });
+        if has_sel {
+            st.hits.push(HistoryHit {
+                id: HistoryControl::Pin,
+                rect: pin_rc,
+            });
+            st.hits.push(HistoryHit {
+                id: HistoryControl::Copy,
+                rect: copy_rc,
+            });
+            st.hits.push(HistoryHit {
+                id: HistoryControl::Save,
+                rect: save_rc,
+            });
+            st.hits.push(HistoryHit {
+                id: HistoryControl::Delete,
+                rect: del_rc,
+            });
+        }
     }
 
     blit_surface_with_texts(hdc, w, h, &st.bgra, &st.fonts, &texts);
@@ -771,7 +789,7 @@ unsafe extern "system" fn history_wnd_proc(
                 None
             });
             if let Some(f) = frame {
-                if let Err(err) = pin::spawn_pin_window(f) {
+                if let Err(err) = pin::spawn_pin_window_centered(f, hwnd) {
                     error!("failed to pin history image: {err}");
                 }
             }
@@ -797,11 +815,14 @@ unsafe extern "system" fn history_wnd_proc(
                         None
                     }
                     HistoryControl::ClearAll => {
-                        st.store.clear();
-                        st.thumbs.clear();
-                        st.selected = None;
-                        st.toast = Some("已清空历史记录");
-                        let _ = InvalidateRect(hwnd, None, false);
+                        if !st.store.entries().is_empty() {
+                            st.store.clear();
+                            st.thumbs.clear();
+                            st.selected = None;
+                            st.hovered = None;
+                            st.toast = Some("已清空历史记录");
+                            let _ = InvalidateRect(hwnd, None, false);
+                        }
                         None
                     }
                     HistoryControl::Delete => {
@@ -813,6 +834,7 @@ unsafe extern "system" fn history_wnd_proc(
                                 }
                                 if st.store.entries().is_empty() {
                                     st.selected = None;
+                                    st.hovered = None;
                                 } else {
                                     st.selected = Some(idx.min(st.store.entries().len() - 1));
                                 }
@@ -831,7 +853,7 @@ unsafe extern "system" fn history_wnd_proc(
             if let Some((act, frame)) = action {
                 match act {
                     HistoryControl::Pin => {
-                        if let Err(err) = pin::spawn_pin_window(frame) {
+                        if let Err(err) = pin::spawn_pin_window_centered(frame, hwnd) {
                             error!("failed to pin history image: {err}");
                         }
                     }
@@ -866,4 +888,15 @@ unsafe extern "system" fn history_wnd_proc(
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
+}
+
+/// 若当前存在已打开的截图历史窗口，主题切换后立即刷新重绘。
+pub fn refresh_theme_if_open() {
+    HISTORY_WIN.with(|slot| {
+        if let Some(st) = slot.borrow().as_ref() {
+            unsafe {
+                let _ = InvalidateRect(st.hwnd, None, false);
+            }
+        }
+    });
 }

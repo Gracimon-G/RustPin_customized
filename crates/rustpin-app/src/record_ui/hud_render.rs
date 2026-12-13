@@ -30,7 +30,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::text::rasterize_text_mask;
-use crate::theme::WHITE;
+use crate::theme::PURE_WHITE as WHITE;
 
 use super::hud_state::{ClickButton, HudSnapshot, KEY_LIFETIME_MS, RIPPLE_LIFETIME_MS};
 

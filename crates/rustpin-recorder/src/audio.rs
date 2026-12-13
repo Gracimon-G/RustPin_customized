@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tracing::warn;
 use windows::Win32::Media::Audio::{
@@ -49,9 +49,77 @@ pub fn mix_pcm16_into(dst: &mut [i16], src: &[i16]) {
 }
 
 const MAX_BUFFERED_SAMPLES: usize = AUDIO_SAMPLE_RATE as usize * AUDIO_CHANNELS as usize * 4;
+const LOOPBACK_JITTER_HOLD_FRAMES: u64 = (AUDIO_SAMPLE_RATE as u64 * 20) / 1000;
+const BOTH_SKEW_LIMIT_SAMPLES: usize = (AUDIO_SAMPLE_RATE as usize * AUDIO_CHANNELS as usize) / 5;
+const BOTH_SKEW_KEEP_SAMPLES: usize = (AUDIO_SAMPLE_RATE as usize * AUDIO_CHANNELS as usize) / 10;
+
+/// 计算回环静音阶段需要补齐的立体声帧数（基于真实流逝时间而非固定 sleep 假定值）。
+fn compute_loopback_silence_frames(
+    active_elapsed: Duration,
+    emitted_frames: u64,
+    got_any: bool,
+    finalizing: bool,
+) -> usize {
+    let expected_frames =
+        ((active_elapsed.as_nanos() * AUDIO_SAMPLE_RATE as u128) / 1_000_000_000) as u64;
+    if finalizing {
+        return expected_frames
+            .saturating_sub(emitted_frames)
+            .min(AUDIO_SAMPLE_RATE as u64) as usize;
+    }
+    if got_any {
+        return 0;
+    }
+    let target_frames = expected_frames.saturating_sub(LOOPBACK_JITTER_HOLD_FRAMES);
+    target_frames.saturating_sub(emitted_frames) as usize
+}
+
+fn drain_both_samples(
+    sys_g: &mut VecDeque<i16>,
+    mic_g: &mut VecDeque<i16>,
+    flush_all: bool,
+) -> Vec<i16> {
+    let common = sys_g.len().min(mic_g.len()) & !1;
+    let mut out = if common > 0 {
+        let mut mixed: Vec<i16> = sys_g.drain(..common).collect();
+        let mic_chunk: Vec<i16> = mic_g.drain(..common).collect();
+        mix_pcm16_into(&mut mixed, &mic_chunk);
+        mixed
+    } else {
+        Vec::new()
+    };
+
+    if flush_all {
+        let sys_rem = sys_g.len() & !1;
+        if sys_rem > 0 {
+            out.extend(sys_g.drain(..sys_rem));
+        }
+        let mic_rem = mic_g.len() & !1;
+        if mic_rem > 0 {
+            out.extend(mic_g.drain(..mic_rem));
+        }
+        return out;
+    }
+
+    // 若某一轨异常断流且另一轨堆积超过 200ms，则释放超出 100ms 容限的音频，避免整路音频卡死或丢帧。
+    if sys_g.len() > BOTH_SKEW_LIMIT_SAMPLES && mic_g.len() < 2 {
+        let excess = (sys_g.len() - BOTH_SKEW_KEEP_SAMPLES) & !1;
+        if excess > 0 {
+            out.extend(sys_g.drain(..excess));
+        }
+    } else if mic_g.len() > BOTH_SKEW_LIMIT_SAMPLES && sys_g.len() < 2 {
+        let excess = (mic_g.len() - BOTH_SKEW_KEEP_SAMPLES) & !1;
+        if excess > 0 {
+            out.extend(mic_g.drain(..excess));
+        }
+    }
+
+    out
+}
 
 /// 基于 Windows 原生 WASAPI 的音频采集器，统一输出 48 kHz / 16-bit / 双声道 PCM。
 pub struct AudioCapturer {
+    armed: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
     sys_buf: Arc<Mutex<VecDeque<i16>>>,
@@ -66,6 +134,7 @@ impl AudioCapturer {
         if source == AudioSource::None {
             return None;
         }
+        let armed = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
         let paused = Arc::new(AtomicBool::new(false));
         let sys_buf = Arc::new(Mutex::new(VecDeque::with_capacity(48_000)));
@@ -80,11 +149,12 @@ impl AudioCapturer {
 
         if want_sys {
             let (tx, rx) = std::sync::mpsc::channel();
+            let armed_c = Arc::clone(&armed);
             let stop_c = Arc::clone(&stop);
             let paused_c = Arc::clone(&paused);
             let buf_c = Arc::clone(&sys_buf);
             let handle = thread::spawn(move || {
-                run_wasapi_loop(true, stop_c, paused_c, buf_c, tx);
+                run_wasapi_loop(true, armed_c, stop_c, paused_c, buf_c, tx);
             });
             if rx.recv_timeout(Duration::from_secs(2)).unwrap_or(false) {
                 has_sys = true;
@@ -96,11 +166,12 @@ impl AudioCapturer {
 
         if want_mic {
             let (tx, rx) = std::sync::mpsc::channel();
+            let armed_c = Arc::clone(&armed);
             let stop_c = Arc::clone(&stop);
             let paused_c = Arc::clone(&paused);
             let buf_c = Arc::clone(&mic_buf);
             let handle = thread::spawn(move || {
-                run_wasapi_loop(false, stop_c, paused_c, buf_c, tx);
+                run_wasapi_loop(false, armed_c, stop_c, paused_c, buf_c, tx);
             });
             if rx.recv_timeout(Duration::from_secs(2)).unwrap_or(false) {
                 has_mic = true;
@@ -111,10 +182,15 @@ impl AudioCapturer {
         }
 
         if !has_sys && !has_mic {
+            stop.store(true, Ordering::Relaxed);
             return None;
         }
 
+        // 待全部启用的音频通道均初始化就绪后再统一起跑，防止双轨时间线错位。
+        armed.store(true, Ordering::Release);
+
         Some(Self {
+            armed,
             stop,
             paused,
             sys_buf,
@@ -129,8 +205,7 @@ impl AudioCapturer {
         self.paused.store(paused, Ordering::Relaxed);
     }
 
-    /// 取出已采集并完成混音的 16-bit 立体声 PCM 字节流（长度恒为 4 的整数倍）。
-    pub fn drain_pcm_bytes(&self) -> Vec<u8> {
+    fn take_pcm_bytes(&self, flush_all: bool) -> Vec<u8> {
         let mut out_samples: Vec<i16> = match (self.has_sys, self.has_mic) {
             (true, false) => drain_all(&self.sys_buf),
             (false, true) => drain_all(&self.mic_buf),
@@ -139,14 +214,7 @@ impl AudioCapturer {
                     self.sys_buf.lock().unwrap_or_else(|e| e.into_inner()),
                     self.mic_buf.lock().unwrap_or_else(|e| e.into_inner()),
                 );
-                let count = sys_g.len().min(mic_g.len()) & !1;
-                if count == 0 {
-                    return Vec::new();
-                }
-                let mut mixed: Vec<i16> = sys_g.drain(..count).collect();
-                let mic_chunk: Vec<i16> = mic_g.drain(..count).collect();
-                mix_pcm16_into(&mut mixed, &mic_chunk);
-                mixed
+                drain_both_samples(&mut sys_g, &mut mic_g, flush_all)
             }
             (false, false) => Vec::new(),
         };
@@ -160,6 +228,20 @@ impl AudioCapturer {
         bytes
     }
 
+    /// 取出已采集并完成混音的 16-bit 立体声 PCM 字节流（长度恒为 4 的整数倍）。
+    pub fn drain_pcm_bytes(&self) -> Vec<u8> {
+        self.take_pcm_bytes(false)
+    }
+
+    /// 停止全部采集线程并排空所有剩余尾包。
+    pub fn stop_and_drain(mut self) -> Vec<u8> {
+        self.stop.store(true, Ordering::Relaxed);
+        for h in self.threads.drain(..) {
+            let _ = h.join();
+        }
+        self.take_pcm_bytes(true)
+    }
+
     pub fn stop(mut self) {
         self.stop.store(true, Ordering::Relaxed);
         for h in self.threads.drain(..) {
@@ -170,6 +252,7 @@ impl AudioCapturer {
 
 impl Drop for AudioCapturer {
     fn drop(&mut self) {
+        let _ = self.armed.load(Ordering::Relaxed);
         self.stop.store(true, Ordering::Relaxed);
         for h in self.threads.drain(..) {
             let _ = h.join();
@@ -193,8 +276,17 @@ fn push_samples(buf: &Mutex<VecDeque<i16>>, samples: &[i16]) {
     g.extend(samples.iter().copied());
 }
 
+fn push_silence_frames(buf: &Mutex<VecDeque<i16>>, frames: usize) {
+    if frames == 0 {
+        return;
+    }
+    let zeros = vec![0i16; frames * AUDIO_CHANNELS as usize];
+    push_samples(buf, &zeros);
+}
+
 fn run_wasapi_loop(
     loopback: bool,
+    armed: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
     out_buf: Arc<Mutex<VecDeque<i16>>>,
@@ -212,15 +304,38 @@ fn run_wasapi_loop(
         };
 
         let _ = ready_tx.send(true);
-        // 10ms 对应的 48kHz 双声道采样数（用于系统回环完全静音时补齐连续时间线）
-        let silence_chunk =
-            vec![0i16; (AUDIO_SAMPLE_RATE / 100) as usize * AUDIO_CHANNELS as usize];
+        let mut was_armed = false;
+        let mut last_tick = Instant::now();
+        let mut active_elapsed = Duration::ZERO;
+        let mut emitted_frames: u64 = 0;
 
         while !stop.load(Ordering::Relaxed) {
             thread::sleep(Duration::from_millis(10));
-            let is_paused = paused.load(Ordering::Relaxed);
-            let mut got_any = false;
+            let now = Instant::now();
+            let is_armed = armed.load(Ordering::Acquire);
+            if !is_armed {
+                last_tick = now;
+                drain_discard_packets(&capture);
+                continue;
+            }
+            if !was_armed {
+                was_armed = true;
+                last_tick = now;
+                active_elapsed = Duration::ZERO;
+                emitted_frames = 0;
+                drain_discard_packets(&capture);
+                continue;
+            }
 
+            let dt = now.saturating_duration_since(last_tick);
+            last_tick = now;
+
+            let is_paused = paused.load(Ordering::Relaxed);
+            if !is_paused {
+                active_elapsed += dt;
+            }
+
+            let mut got_any = false;
             loop {
                 let Ok(packet_frames) = capture.GetNextPacketSize() else {
                     break;
@@ -239,10 +354,10 @@ fn run_wasapi_loop(
                 }
                 if num_frames > 0 && !is_paused {
                     got_any = true;
+                    emitted_frames += num_frames as u64;
                     let sample_count = num_frames as usize * AUDIO_CHANNELS as usize;
                     if (flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0 || data_ptr.is_null() {
-                        let zeros = vec![0i16; sample_count];
-                        push_samples(&out_buf, &zeros);
+                        push_silence_frames(&out_buf, num_frames as usize);
                     } else {
                         let raw = std::slice::from_raw_parts(data_ptr, sample_count * 2);
                         let mut pcm = Vec::with_capacity(sample_count);
@@ -255,9 +370,20 @@ fn run_wasapi_loop(
                 let _ = capture.ReleaseBuffer(num_frames);
             }
 
-            if loopback && !got_any && !is_paused {
-                push_samples(&out_buf, &silence_chunk);
+            if loopback && !is_paused {
+                let pad_frames =
+                    compute_loopback_silence_frames(active_elapsed, emitted_frames, got_any, false);
+                if pad_frames > 0 {
+                    push_silence_frames(&out_buf, pad_frames);
+                    emitted_frames += pad_frames as u64;
+                }
             }
+        }
+
+        if loopback && was_armed && !paused.load(Ordering::Relaxed) {
+            let tail_frames =
+                compute_loopback_silence_frames(active_elapsed, emitted_frames, false, true);
+            push_silence_frames(&out_buf, tail_frames);
         }
 
         let _ = client.Stop();
@@ -266,6 +392,27 @@ fn run_wasapi_loop(
         if com_ok {
             CoUninitialize();
         }
+    }
+}
+
+unsafe fn drain_discard_packets(capture: &IAudioCaptureClient) {
+    loop {
+        let Ok(packet_frames) = capture.GetNextPacketSize() else {
+            break;
+        };
+        if packet_frames == 0 {
+            break;
+        }
+        let mut data_ptr: *mut u8 = std::ptr::null_mut();
+        let mut num_frames: u32 = 0;
+        let mut flags: u32 = 0;
+        if capture
+            .GetBuffer(&mut data_ptr, &mut num_frames, &mut flags, None, None)
+            .is_err()
+        {
+            break;
+        }
+        let _ = capture.ReleaseBuffer(num_frames);
     }
 }
 
@@ -313,5 +460,54 @@ mod tests {
         let src = [20_000i16, -20_000, 500, 500];
         mix_pcm16_into(&mut dst, &src);
         assert_eq!(dst, [i16::MAX, i16::MIN, 1500, 0]);
+    }
+
+    #[test]
+    fn loopback_silence_tracks_wall_clock_without_sleep_drift() {
+        // 模拟 Windows 15.6ms 定时唤醒（10 次循环共 156ms），累计静音帧应随真实时间增长而非固定 10ms
+        let mut emitted: u64 = 0;
+        let step = Duration::from_micros(15_600);
+        let mut elapsed = Duration::ZERO;
+        for _ in 0..10 {
+            elapsed += step;
+            let pad = compute_loopback_silence_frames(elapsed, emitted, false, false);
+            emitted += pad as u64;
+        }
+        let tail = compute_loopback_silence_frames(elapsed, emitted, false, true);
+        emitted += tail as u64;
+        let expected_total =
+            (elapsed.as_nanos() * AUDIO_SAMPLE_RATE as u128 / 1_000_000_000) as u64;
+        assert_eq!(emitted, expected_total);
+
+        // 有真实音频到达时，不插入多余静音帧
+        assert_eq!(
+            compute_loopback_silence_frames(Duration::from_millis(100), 4000, true, false),
+            0
+        );
+    }
+
+    #[test]
+    fn drain_both_handles_normal_mix_skew_and_final_flush() {
+        let mut sys = VecDeque::from(vec![100i16, 200, 300, 400]);
+        let mut mic = VecDeque::from(vec![10i16, 20, 30, 40, 50, 60]);
+        let mixed = drain_both_samples(&mut sys, &mut mic, false);
+        assert_eq!(mixed, vec![110, 220, 330, 440]);
+        assert!(sys.is_empty());
+        assert_eq!(mic.len(), 2);
+
+        // 尾包排空应保留未配对轨道的剩余音频
+        let tail = drain_both_samples(&mut sys, &mut mic, true);
+        assert_eq!(tail, vec![50, 60]);
+        assert!(mic.is_empty());
+
+        // 一轨极端滞后超过 200ms 容限时，应释放超出 100ms 的缓冲避免丢音
+        let mut sys_only = VecDeque::from(vec![7i16; BOTH_SKEW_LIMIT_SAMPLES + 200]);
+        let mut empty_mic = VecDeque::new();
+        let drained = drain_both_samples(&mut sys_only, &mut empty_mic, false);
+        assert_eq!(
+            drained.len(),
+            BOTH_SKEW_LIMIT_SAMPLES + 200 - BOTH_SKEW_KEEP_SAMPLES
+        );
+        assert_eq!(sys_only.len(), BOTH_SKEW_KEEP_SAMPLES);
     }
 }

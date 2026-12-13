@@ -2,8 +2,9 @@ use thiserror::Error;
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Networking::WinHttp::{
     WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable,
-    WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
-    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE,
+    WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
+    WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE,
+    WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
 };
 
 use crate::ai_ocr::{
@@ -250,6 +251,7 @@ fn winhttp_get(host: &str, path: &str) -> Result<String, TranslateError> {
         if session.is_null() {
             return Err(TranslateError::Failed("初始化 WinHTTP 会话失败".into()));
         }
+        let _ = WinHttpSetTimeouts(session, 8_000, 8_000, 8_000, 10_000);
 
         let host_w = HSTRING::from(host);
         let connect = WinHttpConnect(session, &host_w, 443, 0);
@@ -285,6 +287,17 @@ fn winhttp_get(host: &str, path: &str) -> Result<String, TranslateError> {
             ));
         }
 
+        let mut status: u32 = 0;
+        let mut status_len = std::mem::size_of::<u32>() as u32;
+        let _ = WinHttpQueryHeaders(
+            request,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            PCWSTR::null(),
+            Some((&mut status as *mut u32).cast()),
+            &mut status_len,
+            std::ptr::null_mut(),
+        );
+
         let mut bytes = Vec::new();
         loop {
             let mut avail = 0u32;
@@ -304,6 +317,12 @@ fn winhttp_get(host: &str, path: &str) -> Result<String, TranslateError> {
         let _ = WinHttpCloseHandle(request);
         let _ = WinHttpCloseHandle(connect);
         let _ = WinHttpCloseHandle(session);
+
+        if !(200..300).contains(&status) {
+            return Err(TranslateError::Failed(format!(
+                "翻译服务返回 HTTP {status}"
+            )));
+        }
 
         String::from_utf8(bytes).map_err(|e| TranslateError::Failed(format!("响应编码无效: {e}")))
     }

@@ -18,17 +18,52 @@ use self::draw::{
     dist_to_segment, draw_annotation, draw_styled_segment, draw_text_label, to_alpha, to_chinese,
     to_roman,
 };
+pub const PALETTE_LEN: usize = 8;
+
 const DEFAULT_COLOR: Rgba = Rgba::new(0xD9, 0x4B, 0x38, 0xFF);
 const DEFAULT_WATERMARK_COLOR: Rgba = Rgba::new(0x88, 0x90, 0x9E, 0xFF);
 pub(super) const WHITE: Rgba = Rgba::new(0xFF, 0xFF, 0xFF, 0xFF);
 
-pub const COLOR_PALETTE: [Rgba; 6] = [
-    Rgba::new(0xD9, 0x4B, 0x38, 0xFF),
-    Rgba::new(0xE5, 0xC1, 0x58, 0xFF),
-    Rgba::new(0x68, 0xAD, 0x64, 0xFF),
-    Rgba::new(0x5D, 0x92, 0xE8, 0xFF),
-    Rgba::new(0x1F, 0x23, 0x29, 0xFF),
-    Rgba::new(0xFF, 0xFF, 0xFF, 0xFF),
+/// 快捷标注 8 色板默认预设（前四固定为 红 / 蓝 / 黑 / 紫，后四为 绿 / 琥珀黄 / 青 / 白）。
+pub const COLOR_PALETTE: [Rgba; PALETTE_LEN] = [
+    Rgba::new(0xD9, 0x4B, 0x38, 0xFF), // 红
+    Rgba::new(0x26, 0x8B, 0xD2, 0xFF), // 蓝
+    Rgba::new(0x1F, 0x23, 0x29, 0xFF), // 黑
+    Rgba::new(0x6C, 0x71, 0xC4, 0xFF), // 紫
+    Rgba::new(0x2E, 0x9E, 0x5B, 0xFF), // 绿
+    Rgba::new(0xDF, 0x9B, 0x20, 0xFF), // 琥珀黄
+    Rgba::new(0x2A, 0xA1, 0x98, 0xFF), // 青
+    Rgba::new(0xFF, 0xFF, 0xFF, 0xFF), // 白
+];
+
+pub const PALETTE_PRESETS: [(&str, [Rgba; PALETTE_LEN]); 3] = [
+    ("经典办公", COLOR_PALETTE),
+    (
+        "Solarized",
+        [
+            Rgba::new(0xDC, 0x32, 0x2F, 0xFF), // 红
+            Rgba::new(0x26, 0x8B, 0xD2, 0xFF), // 蓝
+            Rgba::new(0x07, 0x36, 0x42, 0xFF), // 黑
+            Rgba::new(0x6C, 0x71, 0xC4, 0xFF), // 紫
+            Rgba::new(0x85, 0x99, 0x00, 0xFF), // 绿
+            Rgba::new(0xB5, 0x89, 0x00, 0xFF), // 琥珀
+            Rgba::new(0x2A, 0xA1, 0x98, 0xFF), // 青
+            Rgba::new(0xFD, 0xF6, 0xE3, 0xFF), // 暖白
+        ],
+    ),
+    (
+        "柔和莫兰迪",
+        [
+            Rgba::new(0xC8, 0x5A, 0x53, 0xFF), // 砖红
+            Rgba::new(0x4A, 0x7C, 0x9B, 0xFF), // 灰蓝
+            Rgba::new(0x2B, 0x30, 0x3A, 0xFF), // 炭黑
+            Rgba::new(0x7D, 0x6B, 0x9E, 0xFF), // 暮紫
+            Rgba::new(0x5B, 0x8C, 0x6A, 0xFF), // 豆绿
+            Rgba::new(0xC9, 0x9E, 0x48, 0xFF), // 姜黄
+            Rgba::new(0x4E, 0x92, 0x91, 0xFF), // 青釉
+            Rgba::new(0xF5, 0xF3, 0xEE, 0xFF), // 米白
+        ],
+    ),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -343,16 +378,30 @@ impl Annotation {
     }
 }
 
+#[derive(Debug, Clone)]
+enum UndoOp {
+    Add { index: usize },
+    Erase { removed: Vec<(usize, Annotation)> },
+}
+
+#[derive(Debug, Clone)]
+enum RedoOp {
+    Add { index: usize, item: Annotation },
+    Erase { indices: Vec<usize> },
+}
+
 pub struct AnnotationCanvas {
     pub items: Vec<Annotation>,
-    pub redo_stack: Vec<Annotation>,
+    undo_stack: Vec<UndoOp>,
+    redo_stack: Vec<RedoOp>,
+    pending_erased: Vec<(usize, Annotation)>,
     pub active_tool: Option<ToolKind>,
     pub draft: Option<Annotation>,
     pub polyline_draft: Option<PolylineDraft>,
     pub editing_text: Option<TextEdit>,
     pub editing_watermark: bool,
     pub eraser_rect: Option<PhysicalRect>,
-    pub palette: [Rgba; 6],
+    pub palette: [Rgba; PALETTE_LEN],
     pub color: Rgba,
     pub thickness: f32,
     pub shape_kind: ShapeKind,
@@ -386,7 +435,9 @@ impl Default for AnnotationCanvas {
     fn default() -> Self {
         Self {
             items: Vec::new(),
+            undo_stack: Vec::new(),
             redo_stack: Vec::new(),
+            pending_erased: Vec::new(),
             active_tool: None,
             draft: None,
             polyline_draft: None,
@@ -430,6 +481,22 @@ impl AnnotationCanvas {
         self.editing_text.is_some() || self.editing_watermark
     }
 
+    fn flush_pending_erase(&mut self) {
+        if !self.pending_erased.is_empty() {
+            let removed = std::mem::take(&mut self.pending_erased);
+            self.undo_stack.push(UndoOp::Erase { removed });
+        }
+    }
+
+    fn push_item_at_end(&mut self, item: Annotation) -> usize {
+        self.flush_pending_erase();
+        let index = self.items.len();
+        self.items.push(item);
+        self.undo_stack.push(UndoOp::Add { index });
+        self.redo_stack.clear();
+        index
+    }
+
     /// 激活水印工具时若尚无水印则立即创建一条全选区斜铺水印，做到即点即见。
     pub fn ensure_watermark(&mut self) {
         if self
@@ -439,8 +506,7 @@ impl AnnotationCanvas {
         {
             return;
         }
-        self.redo_stack.clear();
-        self.items.push(Annotation::Watermark {
+        self.push_item_at_end(Annotation::Watermark {
             text: self.watermark_text.clone(),
             color: self.watermark_color,
             font_size: self.watermark_size,
@@ -681,14 +747,13 @@ impl AnnotationCanvas {
             return false;
         };
         if d.points.len() >= 2 {
-            self.redo_stack.clear();
-            self.items.push(Annotation::Polyline {
+            let idx = self.push_item_at_end(Annotation::Polyline {
                 points: d.points,
                 color: d.color,
                 thickness: d.thickness,
                 line_style: d.line_style,
             });
-            self.last_drawn_index = Some(self.items.len() - 1);
+            self.last_drawn_index = Some(idx);
             true
         } else {
             false
@@ -1041,6 +1106,7 @@ impl AnnotationCanvas {
     pub fn toggle_tool(&mut self, tool: ToolKind) {
         self.commit_text();
         self.commit_polyline();
+        self.flush_pending_erase();
         self.draft = None;
         self.eraser_rect = None;
         self.last_drawn_index = None;
@@ -1064,6 +1130,7 @@ impl AnnotationCanvas {
         }
         self.commit_text();
         self.commit_polyline();
+        self.flush_pending_erase();
         self.draft = None;
         self.eraser_rect = None;
         self.last_drawn_index = None;
@@ -1074,7 +1141,9 @@ impl AnnotationCanvas {
     }
 
     pub fn can_undo(&self) -> bool {
-        !self.items.is_empty() || self.polyline_draft.is_some()
+        !self.undo_stack.is_empty()
+            || !self.pending_erased.is_empty()
+            || self.polyline_draft.is_some()
     }
 
     pub fn undo(&mut self) -> bool {
@@ -1082,28 +1151,71 @@ impl AnnotationCanvas {
             return true;
         }
         self.commit_text();
+        self.flush_pending_erase();
         self.draft = None;
+        self.eraser_rect = None;
         self.last_drawn_index = None;
-        let Some(item) = self.items.pop() else {
-            return false;
-        };
-        if matches!(item, Annotation::Step { .. }) {
-            self.next_step = self.next_step.saturating_sub(1).max(1);
+        while let Some(op) = self.undo_stack.pop() {
+            match op {
+                UndoOp::Add { index } => {
+                    if index >= self.items.len() {
+                        continue;
+                    }
+                    let item = self.items.remove(index);
+                    if matches!(item, Annotation::Step { .. }) {
+                        self.next_step = self.next_step.saturating_sub(1).max(1);
+                    }
+                    self.redo_stack.push(RedoOp::Add { index, item });
+                    return true;
+                }
+                UndoOp::Erase { mut removed } => {
+                    if removed.is_empty() {
+                        continue;
+                    }
+                    let mut indices = Vec::with_capacity(removed.len());
+                    while let Some((idx, item)) = removed.pop() {
+                        let insert_at = idx.min(self.items.len());
+                        self.items.insert(insert_at, item);
+                        indices.push(insert_at);
+                    }
+                    self.redo_stack.push(RedoOp::Erase { indices });
+                    return true;
+                }
+            }
         }
-        self.redo_stack.push(item);
-        true
+        false
     }
 
     pub fn redo(&mut self) -> bool {
+        self.flush_pending_erase();
         self.last_drawn_index = None;
-        let Some(item) = self.redo_stack.pop() else {
-            return false;
-        };
-        if matches!(item, Annotation::Step { .. }) {
-            self.next_step += 1;
+        while let Some(op) = self.redo_stack.pop() {
+            match op {
+                RedoOp::Add { index, item } => {
+                    if matches!(item, Annotation::Step { .. }) {
+                        self.next_step += 1;
+                    }
+                    let insert_at = index.min(self.items.len());
+                    self.items.insert(insert_at, item);
+                    self.undo_stack.push(UndoOp::Add { index: insert_at });
+                    return true;
+                }
+                RedoOp::Erase { mut indices } => {
+                    let mut removed = Vec::with_capacity(indices.len());
+                    while let Some(idx) = indices.pop() {
+                        if idx < self.items.len() {
+                            let item = self.items.remove(idx);
+                            removed.push((idx, item));
+                        }
+                    }
+                    if !removed.is_empty() {
+                        self.undo_stack.push(UndoOp::Erase { removed });
+                        return true;
+                    }
+                }
+            }
         }
-        self.items.push(item);
-        true
+        false
     }
 
     pub fn clear_annotations(&mut self) {
@@ -1113,7 +1225,9 @@ impl AnnotationCanvas {
         self.polyline_draft = None;
         self.eraser_rect = None;
         self.items.clear();
+        self.undo_stack.clear();
         self.redo_stack.clear();
+        self.pending_erased.clear();
         self.last_drawn_index = None;
         self.next_step = 1;
     }
@@ -1173,8 +1287,7 @@ impl AnnotationCanvas {
             return;
         };
         if !edit.text.trim().is_empty() {
-            self.redo_stack.clear();
-            self.items.push(Annotation::Text {
+            let idx = self.push_item_at_end(Annotation::Text {
                 pos: edit.pos,
                 text: edit.text,
                 color: edit.color,
@@ -1183,7 +1296,7 @@ impl AnnotationCanvas {
                 italic: edit.italic,
                 outline: edit.outline,
             });
-            self.last_drawn_index = Some(self.items.len() - 1);
+            self.last_drawn_index = Some(idx);
         }
     }
 
@@ -1244,15 +1357,14 @@ impl AnnotationCanvas {
             ToolKind::Step => {
                 let number = self.next_step;
                 self.next_step += 1;
-                self.redo_stack.clear();
-                self.items.push(Annotation::Step {
+                let idx = self.push_item_at_end(Annotation::Step {
                     center: pt,
                     number,
                     format: self.step_format,
                     color: self.color,
                     size: self.step_size,
                 });
-                self.last_drawn_index = Some(self.items.len() - 1);
+                self.last_drawn_index = Some(idx);
             }
             ToolKind::Mosaic => {
                 self.draft = Some(Annotation::Mosaic {
@@ -1264,12 +1376,15 @@ impl AnnotationCanvas {
                     strength: self.mosaic_strength,
                 });
             }
-            ToolKind::Eraser => match self.eraser_mode {
-                StrokeMode::Brush => self.erase_at(pt),
-                StrokeMode::Rect => {
-                    self.eraser_rect = Some(PhysicalRect::new(pt.x, pt.y, 1, 1));
+            ToolKind::Eraser => {
+                self.flush_pending_erase();
+                match self.eraser_mode {
+                    StrokeMode::Brush => self.erase_at(pt),
+                    StrokeMode::Rect => {
+                        self.eraser_rect = Some(PhysicalRect::new(pt.x, pt.y, 1, 1));
+                    }
                 }
-            },
+            }
         }
     }
 
@@ -1326,11 +1441,22 @@ impl AnnotationCanvas {
     pub fn finish_draw(&mut self) {
         if let Some(area) = self.eraser_rect.take() {
             if area.width >= 4 && area.height >= 4 {
-                self.items.retain(|item| !item.intersects_rect(area));
-                self.last_drawn_index = None;
+                let mut removed = Vec::new();
+                for idx in (0..self.items.len()).rev() {
+                    if self.items[idx].intersects_rect(area) {
+                        let item = self.items.remove(idx);
+                        removed.push((idx, item));
+                    }
+                }
+                if !removed.is_empty() {
+                    self.undo_stack.push(UndoOp::Erase { removed });
+                    self.redo_stack.clear();
+                    self.last_drawn_index = None;
+                }
             }
             return;
         }
+        self.flush_pending_erase();
         let Some(draft) = self.draft.take() else {
             return;
         };
@@ -1353,9 +1479,8 @@ impl AnnotationCanvas {
             }
         };
         if valid {
-            self.redo_stack.clear();
-            self.items.push(draft);
-            self.last_drawn_index = Some(self.items.len() - 1);
+            let idx = self.push_item_at_end(draft);
+            self.last_drawn_index = Some(idx);
         }
     }
 
@@ -1363,7 +1488,8 @@ impl AnnotationCanvas {
         let r = self.eraser_size as f32 * 0.5;
         if let Some(idx) = self.items.iter().rposition(|item| item.hit_test(pt, r)) {
             let removed = self.items.remove(idx);
-            self.redo_stack.push(removed);
+            self.pending_erased.push((idx, removed));
+            self.redo_stack.clear();
             self.last_drawn_index = None;
         }
     }
@@ -1543,6 +1669,7 @@ impl AnnotationCanvas {
     pub fn composite_onto_frame(&mut self, frame: &mut CapturedFrame) {
         self.commit_text();
         self.commit_polyline();
+        self.flush_pending_erase();
         if self.items.is_empty() {
             return;
         }
@@ -1673,5 +1800,90 @@ fn hash_annotation(item: &Annotation, h: &mut DefaultHasher) {
             (color.r, color.g, color.b, color.a).hash(h);
             (font_size, opacity, angle_deg, spacing, offset_x, offset_y).hash(h);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn brush_and_rect_eraser_support_undo_and_redo_preserving_order() {
+        let mut canvas = AnnotationCanvas::default();
+
+        // 1. 绘制 3 个矩形：索引 0、1、2
+        canvas.select_tool(ToolKind::Shape);
+        for (i, x) in [50, 150, 250].into_iter().enumerate() {
+            canvas.begin_draw(PhysicalPoint::new(x, 50));
+            canvas.update_draw(
+                PhysicalPoint::new(x, 50),
+                PhysicalPoint::new(x + 40, 90 + i as i32 * 10),
+            );
+            canvas.finish_draw();
+        }
+        assert_eq!(canvas.items.len(), 3);
+
+        // 2. 画笔橡皮擦单次划过第 2 个和第 1 个矩形
+        canvas.select_tool(ToolKind::Eraser);
+        canvas.eraser_mode = StrokeMode::Brush;
+        canvas.begin_draw(PhysicalPoint::new(170, 70));
+        canvas.update_draw(PhysicalPoint::new(170, 70), PhysicalPoint::new(70, 70));
+        canvas.finish_draw();
+        assert_eq!(canvas.items.len(), 1);
+        assert!(canvas.can_undo());
+
+        // Ctrl+Z 应恢复刚才划掉的两个矩形且保持原顺序，Ctrl+Y 重新擦除
+        assert!(canvas.undo());
+        assert_eq!(canvas.items.len(), 3);
+        let xs: Vec<i32> = canvas
+            .items
+            .iter()
+            .filter_map(|it| match it {
+                Annotation::Shape { rect, .. } => Some(rect.x),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(xs, vec![50, 150, 250]);
+
+        assert!(canvas.redo());
+        assert_eq!(canvas.items.len(), 1);
+        assert!(canvas.undo());
+        assert_eq!(canvas.items.len(), 3);
+
+        // 3. 矩形框选橡皮擦同时擦除前两个矩形，也能撤销/重做且 can_undo 正常
+        canvas.eraser_mode = StrokeMode::Rect;
+        canvas.begin_draw(PhysicalPoint::new(40, 40));
+        canvas.update_draw(PhysicalPoint::new(40, 40), PhysicalPoint::new(200, 120));
+        canvas.finish_draw();
+        assert_eq!(canvas.items.len(), 1);
+
+        assert!(canvas.undo());
+        assert_eq!(canvas.items.len(), 3);
+        assert!(canvas.redo());
+        assert_eq!(canvas.items.len(), 1);
+    }
+
+    #[test]
+    fn can_undo_remains_true_after_erasing_all_items() {
+        let mut canvas = AnnotationCanvas::default();
+        canvas.select_tool(ToolKind::Step);
+        canvas.begin_draw(PhysicalPoint::new(100, 100));
+        assert_eq!(canvas.items.len(), 1);
+        assert_eq!(canvas.next_step, 2);
+
+        canvas.select_tool(ToolKind::Eraser);
+        canvas.eraser_mode = StrokeMode::Brush;
+        canvas.begin_draw(PhysicalPoint::new(100, 100));
+        canvas.finish_draw();
+        assert!(canvas.items.is_empty());
+        assert!(canvas.can_undo());
+
+        assert!(canvas.undo());
+        assert_eq!(canvas.items.len(), 1);
+        assert_eq!(canvas.next_step, 2);
+
+        assert!(canvas.undo());
+        assert!(canvas.items.is_empty());
+        assert_eq!(canvas.next_step, 1);
     }
 }

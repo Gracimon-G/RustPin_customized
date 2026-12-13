@@ -16,10 +16,7 @@ use crate::floating_ui::{
 use crate::icons::draw_eye_icon;
 use crate::render::Surface;
 use crate::text::{TextAlign, TextRun, TextStyle};
-use crate::theme::{
-    PanelTheme, ACCENT, CONTROL_BORDER, DANGER, DANGER_SOFT, PANEL_CANVAS_BG, PANEL_DIVIDER,
-    SUCCESS_SOFT, SUCCESS_TEXT, TEXT_HINT, TOOLBAR_BORDER, TOOLBAR_HOVER, TOOLBAR_ICON, WHITE,
-};
+use crate::theme::{self, PanelTheme, PURE_WHITE};
 
 use super::{
     ControlId, DropdownId, HitItem, InputId, NoticeKind, AI_PROTOCOL_OPTIONS,
@@ -67,17 +64,19 @@ impl PageCtx<'_, '_> {
     }
 
     pub fn draw_row_divider(&mut self, row_y: i32, row_h: i32) {
+        let th = theme::current();
         self.surface.fill_rect(
             self.inner_x(),
             row_y + row_h - 1,
             self.inner_w(),
             1,
-            PANEL_DIVIDER,
+            th.divider,
         );
     }
 
     pub fn draw_section_title(&mut self, y: i32, title: &str) {
         let s = self.scale();
+        let th = theme::current();
         self.texts.push(TextRun {
             x: self.content_x,
             y,
@@ -86,7 +85,7 @@ impl PageCtx<'_, '_> {
             text: title.into(),
             style: TextStyle::UiTitle,
             align: TextAlign::Left,
-            color: TOOLBAR_ICON,
+            color: th.toolbar_icon,
         });
     }
 
@@ -100,6 +99,7 @@ impl PageCtx<'_, '_> {
         divider_below: bool,
     ) {
         let s = self.scale();
+        let th = theme::current();
         let ix = self.inner_x();
         let iw = self.inner_w();
         let row_rect = PhysicalRect::new(ix, row_y, iw as u32, self.pt.row_h as u32);
@@ -124,7 +124,7 @@ impl PageCtx<'_, '_> {
                 TextStyle::UiBody
             },
             align: TextAlign::Left,
-            color: TOOLBAR_ICON,
+            color: th.toolbar_icon,
         });
         self.hits.push(HitItem { id, rect: row_rect });
         if divider_below {
@@ -141,6 +141,7 @@ impl PageCtx<'_, '_> {
         divider_below: bool,
     ) {
         let s = self.scale();
+        let th = theme::current();
         let ix = self.inner_x();
         let dd_w = self.pt.dropdown_w.min(self.inner_w() / 2);
         let dd_x = self.content_x + self.content_w - self.pt.card_pad_x - dd_w;
@@ -158,7 +159,7 @@ impl PageCtx<'_, '_> {
             text: label.into(),
             style: TextStyle::UiBody,
             align: TextAlign::Left,
-            color: TOOLBAR_ICON,
+            color: th.toolbar_icon,
         });
         let is_open = self.open_dropdown.is_some_and(|(id, _)| id == dd_id);
         let is_hov = self.hovered == Some(ControlId::Dropdown(dd_id));
@@ -182,6 +183,7 @@ impl PageCtx<'_, '_> {
 
     pub fn info_row(&mut self, row_y: i32, label: &str, value: &str, divider_below: bool) {
         let s = self.scale();
+        let th = theme::current();
         let ix = self.inner_x();
         let left_w = (180.0 * s).round() as i32;
         self.texts.push(TextRun {
@@ -192,7 +194,7 @@ impl PageCtx<'_, '_> {
             text: label.into(),
             style: TextStyle::UiBody,
             align: TextAlign::Left,
-            color: TOOLBAR_ICON,
+            color: th.toolbar_icon,
         });
         self.texts.push(TextRun {
             x: ix + left_w,
@@ -202,7 +204,7 @@ impl PageCtx<'_, '_> {
             text: value.into(),
             style: TextStyle::UiBody,
             align: TextAlign::LeftEllipsis,
-            color: TEXT_HINT,
+            color: th.text_hint,
         });
         if divider_below {
             self.draw_row_divider(row_y, self.pt.row_h);
@@ -222,6 +224,7 @@ impl PageCtx<'_, '_> {
         divider_below: bool,
     ) {
         let s = self.scale();
+        let th = theme::current();
         let ix = self.inner_x();
         let lbl_w = (140.0 * s).round() as i32;
         let (acc_w, gap) = match accessory {
@@ -238,7 +241,7 @@ impl PageCtx<'_, '_> {
             text: label.into(),
             style: TextStyle::UiBody,
             align: TextAlign::Left,
-            color: TOOLBAR_ICON,
+            color: th.toolbar_icon,
         });
         let inp_rc = PhysicalRect::new(
             ix + lbl_w,
@@ -266,7 +269,7 @@ impl PageCtx<'_, '_> {
         );
         if value.is_empty() && !is_foc {
             if let Some(last) = self.texts.last_mut() {
-                last.color = TEXT_HINT;
+                last.color = th.text_hint;
             }
         }
         self.hits.push(HitItem {
@@ -305,11 +308,11 @@ impl PageCtx<'_, '_> {
                     self.pt.dropdown_h as u32,
                 );
                 let is_hov = self.hovered == Some(id);
-                let bg = if is_hov { TOOLBAR_HOVER } else { WHITE };
+                let bg = if is_hov { th.toolbar_hover } else { th.surface };
                 let border = if is_hov || visible {
-                    ACCENT
+                    th.accent
                 } else {
-                    CONTROL_BORDER
+                    th.control_border
                 };
                 self.surface.fill_rounded_rect(erc, self.pt.ctrl_radius, bg);
                 self.surface
@@ -321,9 +324,9 @@ impl PageCtx<'_, '_> {
                     s,
                     visible,
                     if visible || is_hov {
-                        ACCENT
+                        th.accent
                     } else {
-                        TOOLBAR_ICON
+                        th.toolbar_icon
                     },
                 );
                 self.hits.push(HitItem { id, rect: erc });
@@ -364,6 +367,7 @@ pub(super) fn draw_overlay_layer(
     overlay_hits: &mut Vec<HitItem>,
 ) {
     let s = snap.scale;
+    let th = theme::current();
 
     // 1. 吸顶标题栏（含页面标题、分色自动淡出胶囊、滚动底部分隔线）
     overlay_surface.fill_rect(
@@ -371,7 +375,7 @@ pub(super) fn draw_overlay_layer(
         0,
         (snap.width - snap.side_w - 1).max(0),
         snap.header_h,
-        PANEL_CANVAS_BG,
+        th.canvas_bg,
     );
     if snap.scroll_y > 0 {
         overlay_surface.fill_rect(
@@ -379,7 +383,7 @@ pub(super) fn draw_overlay_layer(
             snap.header_h - 1,
             (snap.width - snap.side_w - 1).max(0),
             1,
-            TOOLBAR_BORDER,
+            th.border,
         );
     }
     let title_h = (34.0 * s).round() as i32;
@@ -392,7 +396,7 @@ pub(super) fn draw_overlay_layer(
         text: snap.tab_label.into(),
         style: TextStyle::UiTitle,
         align: TextAlign::Left,
-        color: TOOLBAR_ICON,
+        color: th.toolbar_icon,
     });
     if let Some((kind, notice)) = snap.saved_notice.as_ref() {
         let nw = (268.0 * s).round().min(snap.content_w as f32 * 0.56) as i32;
@@ -404,8 +408,8 @@ pub(super) fn draw_overlay_layer(
             nh as u32,
         );
         let (bg, fg, prefix) = match kind {
-            NoticeKind::Success => (SUCCESS_SOFT, SUCCESS_TEXT, "✓"),
-            NoticeKind::Warning => (DANGER_SOFT, DANGER, "!"),
+            NoticeKind::Success => (th.success_soft, th.success_text, "✓"),
+            NoticeKind::Warning => (th.danger_soft, th.danger, "!"),
         };
         overlay_surface.fill_rounded_rect(nr, nh as f32 * 0.5, bg);
         overlay_texts.push(TextRun {
@@ -460,6 +464,16 @@ pub(super) fn draw_overlay_layer(
     };
     let cfg = snap.config;
     let (labels, selected_idx): (Vec<&str>, usize) = match dd_id {
+        DropdownId::UiTheme => (
+            crate::theme::THEME_OPTIONS
+                .iter()
+                .map(|(_, l)| *l)
+                .collect(),
+            crate::theme::THEME_OPTIONS
+                .iter()
+                .position(|(k, _)| *k == cfg.ui_theme)
+                .unwrap_or(0),
+        ),
         DropdownId::HistoryLimit => (
             HISTORY_LIMIT_OPTIONS.iter().map(|(_, l)| *l).collect(),
             HISTORY_LIMIT_OPTIONS
@@ -563,8 +577,8 @@ pub(super) fn draw_overlay_layer(
     };
     let pop_rect = PhysicalRect::new(anchor.x, pop_y, anchor.width, pop_h as u32);
     overlay_surface.draw_soft_shadow(pop_rect, 8.0 * s, (3.0 * s).round() as i32);
-    overlay_surface.fill_rounded_rect(pop_rect, 8.0 * s, WHITE);
-    overlay_surface.stroke_rounded_rect(pop_rect, 8.0 * s, 1.0, TOOLBAR_BORDER);
+    overlay_surface.fill_rounded_rect(pop_rect, 8.0 * s, th.surface);
+    overlay_surface.stroke_rounded_rect(pop_rect, 8.0 * s, 1.0, th.border);
 
     for (i, label) in labels.iter().enumerate() {
         let opt_rect = PhysicalRect::new(
@@ -577,9 +591,9 @@ pub(super) fn draw_overlay_layer(
         let is_sel = i == selected_idx;
         let is_hov = snap.hovered == Some(id);
         if is_sel {
-            overlay_surface.fill_rounded_rect(opt_rect, 6.0 * s, ACCENT);
+            overlay_surface.fill_rounded_rect(opt_rect, 6.0 * s, th.accent);
         } else if is_hov {
-            overlay_surface.fill_rounded_rect(opt_rect, 6.0 * s, TOOLBAR_HOVER);
+            overlay_surface.fill_rounded_rect(opt_rect, 6.0 * s, th.toolbar_hover);
         }
         overlay_texts.push(TextRun {
             x: opt_rect.x + (10.0 * s).round() as i32,
@@ -593,7 +607,11 @@ pub(super) fn draw_overlay_layer(
                 TextStyle::UiBody
             },
             align: TextAlign::LeftEllipsis,
-            color: if is_sel { WHITE } else { TOOLBAR_ICON },
+            color: if is_sel {
+                th.on_accent
+            } else {
+                th.toolbar_icon
+            },
         });
         overlay_hits.push(HitItem { id, rect: opt_rect });
     }
@@ -611,7 +629,11 @@ pub(super) fn draw_mini_checkerboard(surface: &mut Surface<'_>, rect: PhysicalRe
         let mut col = 0;
         while x < rect.right() {
             let cw = (rect.right() - x).min(cell);
-            let c = if (row + col) % 2 == 0 { WHITE } else { dark };
+            let c = if (row + col) % 2 == 0 {
+                PURE_WHITE
+            } else {
+                dark
+            };
             surface.fill_rect(x, y, cw, ch, c);
             x += cell;
             col += 1;

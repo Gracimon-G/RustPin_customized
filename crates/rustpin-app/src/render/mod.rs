@@ -142,7 +142,7 @@ enum LayerKey {
         tool: ToolKind,
         hovered_style: Option<StyleWidget>,
         popover: StylePopover,
-        palette: [Rgba; 6],
+        palette: [Rgba; crate::canvas::PALETTE_LEN],
         color: Rgba,
         thickness_bits: u32,
         shape_kind: ShapeKind,

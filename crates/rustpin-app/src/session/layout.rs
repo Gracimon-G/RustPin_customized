@@ -210,12 +210,13 @@ impl CaptureSession {
         let h = (30.0 * scale).round() as i32;
         let sq = h;
 
-        let mut specs: Vec<Option<(StyleWidget, i32)>> = Vec::with_capacity(16);
+        let swatch_w = (24.0 * scale).round() as i32;
+        let mut specs: Vec<Option<(StyleWidget, i32)>> = Vec::with_capacity(20);
         let push_colors = |specs: &mut Vec<Option<(StyleWidget, i32)>>| {
             specs.push(Some((StyleWidget::ActiveSwatch, sq)));
             specs.push(None);
-            for i in 0..6 {
-                specs.push(Some((StyleWidget::ColorSwatch(i), sq)));
+            for i in 0..crate::canvas::PALETTE_LEN {
+                specs.push(Some((StyleWidget::ColorSwatch(i), swatch_w)));
             }
         };
 

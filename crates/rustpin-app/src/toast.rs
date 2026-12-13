@@ -26,13 +26,10 @@ use crate::floating_ui::{
     apply_cursor, apply_rounded_window_region, blit_surface_with_texts, track_mouse_leave,
     window_scale_factor, CursorKind, WM_MOUSELEAVE,
 };
-use crate::icons::draw_checkmark_icon;
+use crate::icons::{draw_checkmark_icon, draw_error_icon};
 use crate::render::Surface;
 use crate::text::{FontSet, TextAlign, TextRun, TextStyle};
-use crate::theme::{
-    ACCENT, SUCCESS_GREEN, SUCCESS_SOFT, TEXT_MUTED, TOOLBAR_BG, TOOLBAR_BORDER, TOOLBAR_ICON,
-    WHITE,
-};
+use crate::theme;
 
 const TOAST_CLASS: windows::core::PCWSTR = w!("RustPin.FloatingToastWindow");
 const TIMER_DISMISS: usize = 1;
@@ -47,6 +44,7 @@ struct ToastState {
     title: String,
     subtitle: String,
     reveal_path: Option<PathBuf>,
+    is_error: bool,
     fonts: FontSet,
     bgra: Vec<u8>,
     hovered: bool,
@@ -69,7 +67,7 @@ pub fn close_toast() {
 }
 
 /// 在主屏右下角弹出非阻塞通知卡片；若提供 `reveal_path`，点击卡片可在资源管理器中选中文件。
-pub fn show_toast(title: String, subtitle: String, reveal_path: Option<PathBuf>) {
+pub fn show_toast(title: String, subtitle: String, reveal_path: Option<PathBuf>, is_error: bool) {
     close_toast();
 
     let Ok(hinstance) = (unsafe { GetModuleHandleW(None) }) else {
@@ -126,6 +124,7 @@ pub fn show_toast(title: String, subtitle: String, reveal_path: Option<PathBuf>)
         title,
         subtitle,
         reveal_path,
+        is_error,
         fonts: FontSet::new(scale),
         bgra: vec![0u8; (width as usize) * (height as usize) * 4],
         hovered: false,
@@ -164,34 +163,40 @@ fn primary_work_area() -> RECT {
 }
 
 fn reveal_in_explorer(path: &Path) {
-    let mut arg = String::from("/select,");
-    arg.push_str(&path.to_string_lossy());
-    let _ = Command::new("explorer.exe").arg(arg).spawn();
+    use std::os::windows::process::CommandExt;
+    let raw = format!("/select,\"{}\"", path.to_string_lossy());
+    let _ = Command::new("explorer.exe").raw_arg(raw).spawn();
 }
 
 fn render_toast(st: &mut ToastState, hdc: HDC) {
     let w = st.width;
     let h = st.height;
     let s = st.scale;
+    let th = theme::current();
     let radius = 11.0 * s;
     let full = PhysicalRect::new(0, 0, w as u32, h as u32);
     let border_color = if st.hovered && st.reveal_path.is_some() {
-        ACCENT
+        th.accent
     } else {
-        TOOLBAR_BORDER
+        th.border
     };
 
     {
         let mut surface = Surface::new(w as usize, h as usize, &mut st.bgra);
-        surface.fill_rect(0, 0, w, h, WHITE);
-        surface.fill_rounded_rect(full, radius, TOOLBAR_BG);
+        surface.fill_rect(0, 0, w, h, th.surface);
+        surface.fill_rounded_rect(full, radius, th.toolbar_bg);
         surface.stroke_rounded_rect(full, radius, (1.2 * s).max(1.0), border_color);
 
         let badge_d = 32.0 * s;
         let bx = 14.0 * s + badge_d * 0.5;
         let by = h as f32 * 0.5;
-        surface.fill_circle(bx, by, badge_d * 0.5, SUCCESS_SOFT);
-        draw_checkmark_icon(&mut surface, bx, by, 14.0 * s, SUCCESS_GREEN);
+        if st.is_error {
+            surface.fill_circle(bx, by, badge_d * 0.5, th.danger_soft);
+            draw_error_icon(&mut surface, bx, by, 14.0 * s, th.danger);
+        } else {
+            surface.fill_circle(bx, by, badge_d * 0.5, th.success_soft);
+            draw_checkmark_icon(&mut surface, bx, by, 14.0 * s, th.success_green);
+        }
     }
 
     let text_x = (56.0 * s).round() as i32;
@@ -202,9 +207,9 @@ fn render_toast(st: &mut ToastState, hdc: HDC) {
     let sub_h = (20.0 * s).round() as i32;
 
     let sub_color = if st.hovered && st.reveal_path.is_some() {
-        ACCENT
+        th.accent
     } else {
-        TEXT_MUTED
+        th.text_muted
     };
 
     let texts = [
@@ -216,7 +221,7 @@ fn render_toast(st: &mut ToastState, hdc: HDC) {
             text: st.title.clone(),
             style: TextStyle::UiBodySemibold,
             align: TextAlign::LeftEllipsis,
-            color: TOOLBAR_ICON,
+            color: th.toolbar_icon,
         },
         TextRun {
             x: text_x,

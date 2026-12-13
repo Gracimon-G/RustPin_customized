@@ -154,20 +154,25 @@ impl OcrManager {
             return Err(OcrError::InvalidImage("图像尺寸为空".into()));
         }
 
+        let mut primary_err: Option<OcrError> = None;
         if self.engine.is_available() {
-            return self
-                .engine
-                .recognize(frame)
-                .map(|r| (r, self.engine.name().to_string()));
+            match self.engine.recognize(frame) {
+                Ok(r) => return Ok((r, self.engine.name().to_string())),
+                Err(err) => primary_err = Some(err),
+            }
         }
 
         if self.config.fallback_to_windows && self.engine.kind() != OcrProviderKind::WindowsNative {
             let fallback = WindowsOcrEngine::new(self.config.windows.clone());
             if fallback.is_available() {
-                return fallback
-                    .recognize(frame)
-                    .map(|r| (r, format!("{}（已回退）", fallback.name())));
+                if let Ok(r) = fallback.recognize(frame) {
+                    return Ok((r, format!("{}（已回退）", fallback.name())));
+                }
             }
+        }
+
+        if let Some(err) = primary_err {
+            return Err(err);
         }
 
         Err(OcrError::NotConfigured(format!(

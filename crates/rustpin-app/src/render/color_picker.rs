@@ -15,10 +15,7 @@ use rustpin_core::{PhysicalRect, Rgba};
 use crate::color_picker::{hsv_to_rgba, ColorPickerState, PickerFocus, PickerHit};
 use crate::icons::draw_chevron_icon;
 use crate::text::{TextAlign, TextRun, TextStyle};
-use crate::theme::{
-    ACCENT, ACCENT_HOVER, CONTROL_BORDER, PANEL_CANVAS_BG, PANEL_DIVIDER, TEXT_HINT,
-    TOOLBAR_ACTIVE, TOOLBAR_BORDER, TOOLBAR_HOVER, TOOLBAR_ICON, WHITE,
-};
+use crate::theme::{self, PURE_WHITE};
 
 use super::surface::Surface;
 use super::{push_clamped, shadow_bounds};
@@ -87,9 +84,10 @@ pub(super) fn draw_color_picker(
 
     // 1. 主窗口投影、白底与浅灰标题栏
     surface.draw_soft_shadow(panel, radius, (4.0 * s).round() as i32);
-    surface.fill_rounded_rect(panel, radius, WHITE);
-    draw_top_rounded_header(surface, header, radius, PANEL_CANVAS_BG);
-    surface.stroke_rounded_rect(panel, radius, 1.0, TOOLBAR_BORDER);
+    let th = theme::current();
+    surface.fill_rounded_rect(panel, radius, th.surface);
+    draw_top_rounded_header(surface, header, radius, th.canvas_bg);
+    surface.stroke_rounded_rect(panel, radius, 1.0, th.border);
 
     // 标题栏左侧迷你品牌徽章与「选择颜色」标题
     draw_picker_brand_badge(surface, icon_r, s);
@@ -101,12 +99,12 @@ pub(super) fn draw_color_picker(
         text: "选择颜色".into(),
         style: TextStyle::UiRegular,
         align: TextAlign::Left,
-        color: TOOLBAR_ICON,
+        color: th.toolbar_icon,
     });
 
     // 右上角关闭按钮 ×
     if picker.hovered == Some(PickerHit::CloseBtn) {
-        surface.fill_rounded_rect(close_r, 5.0 * s, TOOLBAR_HOVER);
+        surface.fill_rounded_rect(close_r, 5.0 * s, th.toolbar_hover);
     }
     let ccx = close_r.x as f32 + close_r.width as f32 * 0.5;
     let ccy = close_r.y as f32 + close_r.height as f32 * 0.5;
@@ -118,7 +116,7 @@ pub(super) fn draw_color_picker(
         ccx + arm,
         ccy + arm,
         stroke,
-        TOOLBAR_ICON,
+        th.toolbar_icon,
     );
     surface.draw_line_aa(
         ccx + arm,
@@ -126,7 +124,7 @@ pub(super) fn draw_color_picker(
         ccx - arm,
         ccy + arm,
         stroke,
-        TOOLBAR_ICON,
+        th.toolbar_icon,
     );
 
     // 2. 二维饱和度/明度渐变方格 + 双环指示圆
@@ -142,7 +140,7 @@ pub(super) fn draw_color_picker(
         1.2 * s,
         Rgba::new(0, 0, 0, 88),
     );
-    surface.fill_circle(sv_cx, sv_cy, sv_ring_r, WHITE);
+    surface.fill_circle(sv_cx, sv_cy, sv_ring_r, PURE_WHITE);
     surface.fill_circle(
         sv_cx,
         sv_cy,
@@ -155,20 +153,32 @@ pub(super) fn draw_color_picker(
     surface.fill_rounded_rect(
         eye_r,
         btn_r,
-        if eye_hovered { TOOLBAR_HOVER } else { WHITE },
+        if eye_hovered {
+            th.toolbar_hover
+        } else {
+            th.surface
+        },
     );
     surface.stroke_rounded_rect(
         eye_r,
         btn_r,
         1.0,
-        if eye_hovered { ACCENT } else { CONTROL_BORDER },
+        if eye_hovered {
+            th.accent
+        } else {
+            th.control_border
+        },
     );
     draw_eyedropper_icon(
         surface,
         eye_r.x as f32 + eye_r.width as f32 * 0.5,
         eye_r.y as f32 + eye_r.height as f32 * 0.5,
         s,
-        if eye_hovered { ACCENT } else { TOOLBAR_ICON },
+        if eye_hovered {
+            th.accent
+        } else {
+            th.toolbar_icon
+        },
     );
 
     // 4. 色相彩虹滑轨 + 透明度棋盘格滑轨
@@ -182,11 +192,11 @@ pub(super) fn draw_color_picker(
         fmt_r,
         btn_r,
         if picker.format_menu_open {
-            TOOLBAR_ACTIVE
+            th.toolbar_active
         } else if fmt_hovered {
-            TOOLBAR_HOVER
+            th.toolbar_hover
         } else {
-            WHITE
+            th.surface
         },
     );
     surface.stroke_rounded_rect(
@@ -194,9 +204,9 @@ pub(super) fn draw_color_picker(
         btn_r,
         if picker.format_menu_open { 1.3 } else { 1.0 },
         if picker.format_menu_open || fmt_hovered {
-            ACCENT
+            th.accent
         } else {
-            CONTROL_BORDER
+            th.control_border
         },
     );
     let chev_space = (22.0 * s).round() as i32;
@@ -208,7 +218,7 @@ pub(super) fn draw_color_picker(
         text: picker.format.label().into(),
         style: TextStyle::UiRegular,
         align: TextAlign::Left,
-        color: TOOLBAR_ICON,
+        color: th.toolbar_icon,
     });
     draw_chevron_icon(
         surface,
@@ -216,12 +226,12 @@ pub(super) fn draw_color_picker(
         fmt_r.y as f32 + fmt_r.height as f32 * 0.5,
         s * 0.95,
         picker.format_menu_open,
-        TEXT_HINT,
+        th.text_hint,
     );
 
     // 6. 合体数值输入组（左：颜色值，右：不透明度百分比）
     let input_focused = picker.focus != PickerFocus::None;
-    surface.fill_rounded_rect(group_r, btn_r, WHITE);
+    surface.fill_rounded_rect(group_r, btn_r, th.surface);
     if picker.select_all_pending {
         let sel_pad = (3.0 * s).round() as i32;
         let active_box = match picker.focus {
@@ -236,7 +246,7 @@ pub(super) fn draw_color_picker(
                 (ab.width as i32 - sel_pad * 2).max(4) as u32,
                 (ab.height as i32 - sel_pad * 2).max(4) as u32,
             );
-            surface.fill_rounded_rect(hl, 4.0 * s, TOOLBAR_ACTIVE);
+            surface.fill_rounded_rect(hl, 4.0 * s, th.toolbar_active);
         }
     }
     surface.stroke_rounded_rect(
@@ -244,9 +254,9 @@ pub(super) fn draw_color_picker(
         btn_r,
         if input_focused { 1.35 } else { 1.0 },
         if input_focused {
-            ACCENT
+            th.accent
         } else {
-            CONTROL_BORDER
+            th.control_border
         },
     );
     let div_x = layout.input_divider_x - mb.x;
@@ -255,7 +265,7 @@ pub(super) fn draw_color_picker(
         group_r.y + 1,
         1,
         (group_r.height as i32 - 2).max(2),
-        CONTROL_BORDER,
+        th.control_border,
     );
 
     let color_display = if picker.focus == PickerFocus::ColorInput && !picker.select_all_pending {
@@ -276,7 +286,7 @@ pub(super) fn draw_color_picker(
         text: color_display,
         style: TextStyle::UiRegular,
         align: TextAlign::Left,
-        color: TOOLBAR_ICON,
+        color: th.toolbar_icon,
     });
     texts.push(TextRun {
         x: alpha_in_r.x + (2.0 * s).round() as i32,
@@ -286,7 +296,7 @@ pub(super) fn draw_color_picker(
         text: alpha_display,
         style: TextStyle::UiRegular,
         align: TextAlign::Center,
-        color: TOOLBAR_ICON,
+        color: th.toolbar_icon,
     });
 
     // 7. 底部分隔线 + 「确认」「取消」按钮
@@ -296,13 +306,13 @@ pub(super) fn draw_color_picker(
         bottom_y,
         (panel.width as i32 - 2).max(2),
         1,
-        PANEL_DIVIDER,
+        th.divider,
     );
 
     let confirm_bg = if picker.hovered == Some(PickerHit::ConfirmBtn) {
-        ACCENT_HOVER
+        th.accent_hover
     } else {
-        ACCENT
+        th.accent
     };
     surface.fill_rounded_rect(confirm_r, btn_r, confirm_bg);
     texts.push(TextRun {
@@ -313,16 +323,20 @@ pub(super) fn draw_color_picker(
         text: "确认".into(),
         style: TextStyle::UiRegular,
         align: TextAlign::Center,
-        color: WHITE,
+        color: th.on_accent,
     });
 
     let cancel_hov = picker.hovered == Some(PickerHit::CancelBtn);
     surface.fill_rounded_rect(
         cancel_r,
         btn_r,
-        if cancel_hov { TOOLBAR_HOVER } else { WHITE },
+        if cancel_hov {
+            th.toolbar_hover
+        } else {
+            th.surface
+        },
     );
-    surface.stroke_rounded_rect(cancel_r, btn_r, 1.0, CONTROL_BORDER);
+    surface.stroke_rounded_rect(cancel_r, btn_r, 1.0, th.control_border);
     texts.push(TextRun {
         x: cancel_r.x,
         y: cancel_r.y,
@@ -331,7 +345,7 @@ pub(super) fn draw_color_picker(
         text: "取消".into(),
         style: TextStyle::UiRegular,
         align: TextAlign::Center,
-        color: TOOLBAR_ICON,
+        color: th.toolbar_icon,
     });
 
     // 8. 展开的色彩格式下拉浮层（最顶层）
@@ -339,16 +353,16 @@ pub(super) fn draw_color_picker(
         let menu = to_local(menu_g, mb);
         let menu_r = 8.0 * s;
         surface.draw_soft_shadow(menu, menu_r, (3.0 * s).round() as i32);
-        surface.fill_rounded_rect(menu, menu_r, WHITE);
-        surface.stroke_rounded_rect(menu, menu_r, 1.0, TOOLBAR_BORDER);
+        surface.fill_rounded_rect(menu, menu_r, th.surface);
+        surface.stroke_rounded_rect(menu, menu_r, 1.0, th.border);
         for (fmt, item_g) in layout.format_menu_items {
             let item = to_local(item_g, mb);
             let active = picker.format == fmt;
             let hov = picker.hovered == Some(PickerHit::FormatMenuItem(fmt));
             if active {
-                surface.fill_rounded_rect(item, 5.0 * s, TOOLBAR_ACTIVE);
+                surface.fill_rounded_rect(item, 5.0 * s, th.toolbar_active);
             } else if hov {
-                surface.fill_rounded_rect(item, 5.0 * s, TOOLBAR_HOVER);
+                surface.fill_rounded_rect(item, 5.0 * s, th.toolbar_hover);
             }
             texts.push(TextRun {
                 x: item.x + (8.0 * s).round() as i32,
@@ -358,7 +372,7 @@ pub(super) fn draw_color_picker(
                 text: fmt.label().into(),
                 style: TextStyle::UiRegular,
                 align: TextAlign::Left,
-                color: if active { ACCENT } else { TOOLBAR_ICON },
+                color: if active { th.accent } else { th.toolbar_icon },
             });
         }
     }
@@ -372,7 +386,7 @@ pub(super) fn draw_swatch_checkerboard(
     scale: f32,
 ) {
     let cell = (4.0 * scale).round().max(3.0) as i32;
-    let light = WHITE;
+    let light = PURE_WHITE;
     let dark = Rgba::new(0xD4, 0xD8, 0xE2, 0xFF);
     let rw = rect.width as f32;
     let rh = rect.height as f32;
@@ -691,7 +705,7 @@ fn draw_alpha_slider(surface: &mut Surface<'_>, track: PhysicalRect, current: Rg
 fn draw_slider_knob(surface: &mut Surface<'_>, cx: f32, cy: f32, fill: Rgba, s: f32) {
     let outer_r = (7.2 * s).max(6.0);
     surface.stroke_circle(cx, cy, outer_r + 0.7 * s, 1.1 * s, Rgba::new(0, 0, 0, 56));
-    surface.fill_circle(cx, cy, outer_r, WHITE);
+    surface.fill_circle(cx, cy, outer_r, PURE_WHITE);
     surface.fill_circle(cx, cy, (outer_r - 2.3 * s).max(3.0), fill);
 }
 

@@ -59,6 +59,23 @@ pub fn capture_gdi(bounds: PhysicalRect) -> Result<CapturedFrame, CaptureError> 
         return Err(CaptureError::NoMonitors);
     }
 
+    let byte_len = (bounds.width as usize) * (bounds.height as usize) * 4;
+    let mut bgra = vec![0u8; byte_len];
+    capture_gdi_into(bounds, bounds, &mut bgra)?;
+
+    Ok(CapturedFrame::new(bounds, bgra)?)
+}
+
+/// 将指定屏幕区域通过 GDI BitBlt 精确拷贝到 `virtual_bounds` 对应的目标 BGRA 画布中。
+pub(crate) fn capture_gdi_into(
+    region: PhysicalRect,
+    virtual_bounds: PhysicalRect,
+    dst_bgra: &mut [u8],
+) -> Result<(), CaptureError> {
+    let Some(clipped) = region.intersect(&virtual_bounds) else {
+        return Ok(());
+    };
+
     let screen_dc = ScreenDc::acquire()?;
     let mem_dc = unsafe { CreateCompatibleDC(screen_dc.0) };
     if mem_dc.is_invalid() {
@@ -70,8 +87,8 @@ pub fn capture_gdi(bounds: PhysicalRect) -> Result<CapturedFrame, CaptureError> 
     let bmi = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: bounds.width as i32,
-            biHeight: -(bounds.height as i32),
+            biWidth: clipped.width as i32,
+            biHeight: -(clipped.height as i32),
             biPlanes: 1,
             biBitCount: 32,
             biCompression: BI_RGB.0,
@@ -90,11 +107,11 @@ pub fn capture_gdi(bounds: PhysicalRect) -> Result<CapturedFrame, CaptureError> 
             mem_dc.0,
             0,
             0,
-            bounds.width as i32,
-            bounds.height as i32,
+            clipped.width as i32,
+            clipped.height as i32,
             screen_dc.0,
-            bounds.x,
-            bounds.y,
+            clipped.x,
+            clipped.y,
             SRCCOPY | CAPTUREBLT,
         )
     };
@@ -103,13 +120,20 @@ pub fn capture_gdi(bounds: PhysicalRect) -> Result<CapturedFrame, CaptureError> 
     }
     blit_result?;
 
-    let byte_len = (bounds.width as usize) * (bounds.height as usize) * 4;
-    let mut bgra = vec![0u8; byte_len];
-    unsafe {
-        std::ptr::copy_nonoverlapping(bits as *const u8, bgra.as_mut_ptr(), byte_len);
-    }
+    let copy_w_bytes = clipped.width as usize * 4;
+    let copy_h = clipped.height as usize;
+    let dst_stride = virtual_bounds.width as usize * 4;
+    let dst_x0 = (clipped.x - virtual_bounds.x) as usize * 4;
+    let dst_y0 = (clipped.y - virtual_bounds.y) as usize;
+    let src_ptr = bits as *const u8;
 
-    Ok(CapturedFrame::new(bounds, bgra)?)
+    for row in 0..copy_h {
+        let src_row =
+            unsafe { std::slice::from_raw_parts(src_ptr.add(row * copy_w_bytes), copy_w_bytes) };
+        let dst_start = (dst_y0 + row) * dst_stride + dst_x0;
+        dst_bgra[dst_start..dst_start + copy_w_bytes].copy_from_slice(src_row);
+    }
+    Ok(())
 }
 
 /// 可复用的区域 GDI 连续抓屏器（面向录屏高频采样）：

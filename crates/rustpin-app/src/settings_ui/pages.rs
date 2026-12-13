@@ -1,9 +1,9 @@
 //! 设置中心各分页内容绘制模块。
 //!
 //! 按侧边栏分页拆分为 7 个独立函数：
-//! - 系统（开机自启、历史条数、数据目录、自动保存开关、配置导入/导出与脱敏备份）；
+//! - 系统（界面外观主题与强调色、开机自启、历史条数、数据目录、自动保存开关、配置导入/导出与脱敏备份）；
 //! - 截图与贴图（快捷键引导、吸附模式、贴图光晕背景/双击行为/置顶、取色历史板与清空）；
-//! - 标注（6 格自定义快捷色板、默认线宽/字号/圆角/文字描边、默认平铺水印样式与重置）；
+//! - 标注（8 格自定义快捷色板与预设、默认线宽/字号/圆角/文字描边、默认平铺水印样式与重置）；
 //! - 保存（自动保存开关、目录浏览/打开、日期时间与时间戳命名格式、前缀实时预览）；
 //! - 文字识别（引擎切换与就绪状态、本地自动检测、路径浏览、AI 接口与 API Key 显示切换小眼睛）；
 //! - 快捷键（全局热键录制与重置、最新全量内置快捷键参考表）；
@@ -12,16 +12,13 @@
 use rustpin_core::PhysicalRect;
 use rustpin_ocr::create_engine;
 
-use crate::canvas::COLOR_PALETTE;
+use crate::canvas::{COLOR_PALETTE, PALETTE_PRESETS};
 use crate::config::{AnnotationPrefs, AppConfig};
 use crate::floating_ui::{
     draw_modern_button, draw_modern_input, draw_panel_card, ButtonStyle, ButtonVariant,
 };
 use crate::text::{TextAlign, TextRun, TextStyle};
-use crate::theme::{
-    ACCENT, DANGER, PANEL_CANVAS_BG, PANEL_DIVIDER, SUCCESS_SOFT, SUCCESS_TEXT, TEXT_HINT,
-    TOOLBAR_BORDER, TOOLBAR_HOVER, TOOLBAR_ICON, TOOLTIP_KEY_BG,
-};
+use crate::theme::{self, ACCENT_PRESETS, THEME_OPTIONS};
 use crate::updater::CURRENT_VERSION;
 
 use super::controls::{draw_mini_checkerboard, parse_swatch_color, InputAccessory, PageCtx};
@@ -36,6 +33,9 @@ use super::{
 /// 供分页绘制只读访问的运行时状态视图（解耦对 `SettingsState` 内部可变字段的借用冲突）。
 pub(super) struct TabView<'a> {
     pub config: &'a AppConfig,
+    pub selected_palette_slot: usize,
+    pub accent_hex_draft: &'a str,
+    pub palette_hex_draft: &'a str,
     pub active_hotkeys: &'a ActiveHotkeys,
     pub recording_hotkey: Option<HotkeyTarget>,
     pub show_ai_api_key: bool,
@@ -71,8 +71,99 @@ fn render_system_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32)
     let s = ctx.scale();
     let cfg = view.config;
     let ix = ctx.inner_x();
+    let th = theme::current();
 
-    // 第一分区：系统常规
+    // 第一分区：界面外观与主题（默认 Solarized Light 暖纸 + 8 主题强调色与自定义 HEX）
+    let card_theme_h = pt.card_pad_y * 2 + pt.row_h * 2;
+    draw_panel_card(
+        ctx.surface,
+        PhysicalRect::new(ctx.content_x, cy, ctx.content_w as u32, card_theme_h as u32),
+        pt,
+    );
+    let mut rty = cy + pt.card_pad_y;
+
+    let theme_label = THEME_OPTIONS
+        .iter()
+        .find(|(k, _)| *k == cfg.ui_theme)
+        .map(|(_, l)| *l)
+        .unwrap_or(THEME_OPTIONS[0].1);
+    ctx.dropdown_row(rty, "界面外观风格", theme_label, DropdownId::UiTheme, true);
+    rty += pt.row_h;
+
+    let accent_lbl_w = (108.0 * s).round() as i32;
+    ctx.texts.push(TextRun {
+        x: ix,
+        y: rty,
+        width: accent_lbl_w,
+        height: pt.row_h,
+        text: "主题强调色".into(),
+        style: TextStyle::UiBody,
+        align: TextAlign::Left,
+        color: th.toolbar_icon,
+    });
+
+    let hex_w = (100.0 * s).round() as i32;
+    let hex_rc = PhysicalRect::new(
+        ctx.content_x + ctx.content_w - pt.card_pad_x - hex_w,
+        rty + (pt.row_h - pt.dropdown_h) / 2,
+        hex_w as u32,
+        pt.dropdown_h as u32,
+    );
+    let is_foc_hex = ctx.focused_input == Some(InputId::UiAccentHex);
+    let is_hov_hex = ctx.hovered == Some(ControlId::Input(InputId::UiAccentHex));
+    draw_modern_input(
+        ctx.surface,
+        hex_rc,
+        view.accent_hex_draft,
+        is_foc_hex,
+        is_hov_hex,
+        pt,
+        ctx.texts,
+    );
+    ctx.hits.push(HitItem {
+        id: ControlId::Input(InputId::UiAccentHex),
+        rect: hex_rc,
+    });
+
+    let sw_sz = (22.0 * s).round() as i32;
+    let sw_gap = (7.0 * s).round() as i32;
+    let sw_y = rty + (pt.row_h - sw_sz) / 2;
+    let active_accent = theme::parse_accent_hex(&cfg.ui_accent).unwrap_or(th.accent);
+    for (i, &(hex, _)) in ACCENT_PRESETS.iter().enumerate() {
+        let sx = ix + accent_lbl_w + i as i32 * (sw_sz + sw_gap);
+        if sx + sw_sz + (8.0 * s).round() as i32 > hex_rc.x {
+            break;
+        }
+        let sw_rc = PhysicalRect::new(sx, sw_y, sw_sz as u32, sw_sz as u32);
+        let col = theme::parse_accent_hex(hex).unwrap_or(th.accent);
+        let id = ControlId::SelectUiAccent(i);
+        let is_sel = col == active_accent;
+        let is_hov = ctx.hovered == Some(id);
+        ctx.surface.fill_rounded_rect(sw_rc, 6.0 * s, col);
+        if is_sel || is_hov {
+            let pad_ring = (2.5 * s).round() as i32;
+            let ring = PhysicalRect::new(
+                sw_rc.x - pad_ring,
+                sw_rc.y - pad_ring,
+                sw_rc.width + (pad_ring * 2) as u32,
+                sw_rc.height + (pad_ring * 2) as u32,
+            );
+            ctx.surface.stroke_rounded_rect(
+                ring,
+                8.0 * s,
+                if is_sel { 1.8 * s } else { 1.2 * s },
+                if is_sel { col } else { th.control_border },
+            );
+        }
+        ctx.hits.push(HitItem { id, rect: sw_rc });
+    }
+
+    cy += card_theme_h + (22.0 * s).round() as i32;
+
+    // 第二分区：系统常规
+    ctx.draw_section_title(cy, "系统常规");
+    cy += (40.0 * s).round() as i32;
+
     let card1_h = pt.card_pad_y * 2 + pt.row_h * 3;
     draw_panel_card(
         ctx.surface,
@@ -140,11 +231,11 @@ fn render_system_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32)
         text: AppConfig::config_path().to_string_lossy().into_owned(),
         style: TextStyle::UiCaption,
         align: TextAlign::LeftEllipsis,
-        color: TEXT_HINT,
+        color: th.text_hint,
     });
     cy += card1_h + (24.0 * s).round() as i32;
 
-    // 第二分区：剪贴板与工作流
+    // 第三分区：剪贴板与工作流
     ctx.draw_section_title(cy, "剪贴板与工作流");
     cy += (42.0 * s).round() as i32;
 
@@ -172,7 +263,7 @@ fn render_system_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32)
     );
     cy += card2_h + (24.0 * s).round() as i32;
 
-    // 第三分区：配置导入与导出
+    // 第四分区：配置导入与导出
     ctx.draw_section_title(cy, "配置备份与迁移");
     cy += (42.0 * s).round() as i32;
 
@@ -369,6 +460,8 @@ fn render_capture_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32
     );
     cy += card2_h + (24.0 * s).round() as i32;
 
+    let th = theme::current();
+
     // 卡片 3：取色历史板（最近 10 个取色记录 + 一键清空）
     let title_row_h = (30.0 * s).round() as i32;
     ctx.texts.push(TextRun {
@@ -379,7 +472,7 @@ fn render_capture_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32
         text: "取色历史板（点击色卡一键复制）".into(),
         style: TextStyle::UiTitle,
         align: TextAlign::Left,
-        color: TOOLBAR_ICON,
+        color: th.toolbar_icon,
     });
     if !cfg.recent_colors.is_empty() {
         let clr_w = (76.0 * s).round() as i32;
@@ -447,24 +540,24 @@ fn render_capture_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32
                 chip_rc,
                 8.0 * s,
                 if is_hov {
-                    TOOLBAR_HOVER
+                    th.toolbar_hover
                 } else {
-                    PANEL_CANVAS_BG
+                    th.canvas_bg
                 },
             );
             ctx.surface.stroke_rounded_rect(
                 chip_rc,
                 8.0 * s,
                 1.0,
-                if is_hov { ACCENT } else { TOOLBAR_BORDER },
+                if is_hov { th.accent } else { th.border },
             );
-            let sw = parse_swatch_color(color_str).unwrap_or(ACCENT);
+            let sw = parse_swatch_color(color_str).unwrap_or(th.accent);
             let dot_r = 8.0 * s;
             let dot_cx = cx as f32 + (18.0 * s);
             let dot_cy = chip_y as f32 + chip_h as f32 * 0.5;
             ctx.surface.fill_circle(dot_cx, dot_cy, dot_r, sw);
             ctx.surface
-                .stroke_circle(dot_cx, dot_cy, dot_r, 1.0, TOOLBAR_BORDER);
+                .stroke_circle(dot_cx, dot_cy, dot_r, 1.0, th.border);
             ctx.texts.push(TextRun {
                 x: cx + (34.0 * s).round() as i32,
                 y: chip_y,
@@ -473,7 +566,7 @@ fn render_capture_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32
                 text: color_str.clone(),
                 style: TextStyle::MonoSemibold,
                 align: TextAlign::LeftEllipsis,
-                color: TOOLBAR_ICON,
+                color: th.toolbar_icon,
             });
             ctx.hits.push(HitItem {
                 id: ControlId::RecentColor(idx),
@@ -484,14 +577,28 @@ fn render_capture_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32
     }
 }
 
+fn palette_slot_role_hint(slot: usize) -> &'static str {
+    match slot {
+        0 => "红 · 重点",
+        1 => "蓝 · 批注",
+        2 => "黑 · 正文",
+        3 => "紫 · 标记",
+        4 => "绿 · 通过",
+        5 => "琥珀 · 警示",
+        6 => "青 · 辅助",
+        _ => "白 · 反白",
+    }
+}
+
 fn render_annotation_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32) -> i32 {
     let pt = ctx.pt;
     let s = ctx.scale();
     let anno = &view.config.annotation;
     let ix = ctx.inner_x();
+    let th = theme::current();
 
-    // 卡片 1：自定义 6 格色板与默认描边参数
-    let card1_h = pt.card_pad_y * 2 + pt.row_h * 5;
+    // 卡片 1：自定义 8 格色板（前 4 格红/蓝/黑/紫）与默认描边参数
+    let card1_h = pt.card_pad_y * 2 + pt.row_h * 6;
     draw_panel_card(
         ctx.surface,
         PhysicalRect::new(ctx.content_x, cy, ctx.content_w as u32, card1_h as u32),
@@ -499,7 +606,7 @@ fn render_annotation_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: 
     );
     let mut ry = cy + pt.card_pad_y;
 
-    let left_w = (150.0 * s).round() as i32;
+    let left_w = (114.0 * s).round() as i32;
     ctx.texts.push(TextRun {
         x: ix,
         y: ry,
@@ -508,10 +615,13 @@ fn render_annotation_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: 
         text: "自定义快捷色板".into(),
         style: TextStyle::UiBody,
         align: TextAlign::Left,
-        color: TOOLBAR_ICON,
+        color: th.toolbar_icon,
     });
-    let sw_sz = (24.0 * s).round() as i32;
-    let sw_gap = (8.0 * s).round() as i32;
+    let sel_slot = view
+        .selected_palette_slot
+        .min(anno.palette.len().saturating_sub(1));
+    let sw_sz = (22.0 * s).round() as i32;
+    let sw_gap = (6.0 * s).round() as i32;
     let sw_y = ry + (pt.row_h - sw_sz) / 2;
     for (i, &col) in anno.palette.iter().enumerate() {
         let sx = ix + left_w + i as i32 * (sw_sz + sw_gap);
@@ -521,9 +631,28 @@ fn render_annotation_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: 
         }
         ctx.surface.fill_rounded_rect(sw_rc, 5.0 * s, col);
         ctx.surface
-            .stroke_rounded_rect(sw_rc, 5.0 * s, 1.0, TOOLBAR_BORDER);
+            .stroke_rounded_rect(sw_rc, 5.0 * s, 1.0, th.border);
+        let id = ControlId::SelectPaletteSlot(i);
+        let is_sel = i == sel_slot;
+        let is_hov = ctx.hovered == Some(id);
+        if is_sel || is_hov {
+            let pad_ring = (2.5 * s).round() as i32;
+            let ring = PhysicalRect::new(
+                sw_rc.x - pad_ring,
+                sw_rc.y - pad_ring,
+                sw_rc.width + (pad_ring * 2) as u32,
+                sw_rc.height + (pad_ring * 2) as u32,
+            );
+            ctx.surface.stroke_rounded_rect(
+                ring,
+                7.5 * s,
+                if is_sel { 1.8 * s } else { 1.2 * s },
+                if is_sel { th.accent } else { th.control_border },
+            );
+        }
+        ctx.hits.push(HitItem { id, rect: sw_rc });
     }
-    let rp_w = (112.0 * s).round() as i32;
+    let rp_w = (104.0 * s).round() as i32;
     let rp_rc = PhysicalRect::new(
         ctx.content_x + ctx.content_w - pt.card_pad_x - rp_w,
         ry + (pt.row_h - pt.btn_h) / 2,
@@ -546,6 +675,114 @@ fn render_annotation_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: 
         id: ControlId::ResetPalette,
         rect: rp_rc,
     });
+    ry += pt.row_h;
+
+    let hint_w = (122.0 * s).round() as i32;
+    ctx.texts.push(TextRun {
+        x: ix,
+        y: ry,
+        width: hint_w,
+        height: pt.row_h,
+        text: format!(
+            "第 {} 格（{}）",
+            sel_slot + 1,
+            palette_slot_role_hint(sel_slot)
+        ),
+        style: TextStyle::UiCaption,
+        align: TextAlign::LeftEllipsis,
+        color: th.text_hint,
+    });
+    let hex_w = (94.0 * s).round() as i32;
+    let hex_rc = PhysicalRect::new(
+        ix + hint_w + (6.0 * s).round() as i32,
+        ry + (pt.row_h - pt.dropdown_h) / 2,
+        hex_w as u32,
+        pt.dropdown_h as u32,
+    );
+    draw_modern_input(
+        ctx.surface,
+        hex_rc,
+        view.palette_hex_draft,
+        ctx.focused_input == Some(InputId::PaletteSlotHex),
+        ctx.hovered == Some(ControlId::Input(InputId::PaletteSlotHex)),
+        pt,
+        ctx.texts,
+    );
+    ctx.hits.push(HitItem {
+        id: ControlId::Input(InputId::PaletteSlotHex),
+        rect: hex_rc,
+    });
+    let mut right_edge = ctx.content_x + ctx.content_w - pt.card_pad_x;
+    let pill_h = pt.btn_h.min((26.0 * s).round() as i32);
+    let pill_gap = (6.0 * s).round() as i32;
+    for (idx, &(name, pal)) in PALETTE_PRESETS.iter().enumerate().rev() {
+        let text_units: f32 = name
+            .chars()
+            .map(|ch| if ch.is_ascii() { 7.5 } else { 13.0 })
+            .sum();
+        let pill_w = ((text_units + 16.0) * s).round().clamp(58.0 * s, 96.0 * s) as i32;
+        let pill_x = right_edge - pill_w;
+        if pill_x < hex_rc.right() + (8.0 * s).round() as i32 {
+            break;
+        }
+        let pill_rc = PhysicalRect::new(
+            pill_x,
+            ry + (pt.row_h - pill_h) / 2,
+            pill_w as u32,
+            pill_h as u32,
+        );
+        let is_active = anno.palette == pal;
+        let is_hov = ctx.hovered == Some(ControlId::ApplyPalettePreset(idx));
+        ctx.surface.fill_rounded_rect(
+            pill_rc,
+            6.0 * s,
+            if is_active {
+                th.toolbar_active
+            } else if is_hov {
+                th.toolbar_hover
+            } else {
+                th.canvas_bg
+            },
+        );
+        ctx.surface.stroke_rounded_rect(
+            pill_rc,
+            6.0 * s,
+            1.0,
+            if is_active {
+                th.accent
+            } else if is_hov {
+                th.control_border
+            } else {
+                th.border
+            },
+        );
+        ctx.texts.push(TextRun {
+            x: pill_rc.x,
+            y: pill_rc.y,
+            width: pill_w,
+            height: pill_h,
+            text: name.into(),
+            style: if is_active {
+                TextStyle::UiSemibold
+            } else {
+                TextStyle::UiCaption
+            },
+            align: TextAlign::Center,
+            color: if is_active {
+                th.accent
+            } else if is_hov {
+                th.toolbar_icon
+            } else {
+                th.text_hint
+            },
+        });
+        ctx.hits.push(HitItem {
+            id: ControlId::ApplyPalettePreset(idx),
+            rect: pill_rc,
+        });
+        right_edge = pill_x - pill_gap;
+    }
+
     ctx.draw_row_divider(ry, pt.row_h);
     ry += pt.row_h;
 
@@ -693,7 +930,7 @@ fn render_annotation_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: 
         text: "仅还原标注参数与快捷色板，保留 OCR、保存目录和快捷键设置".into(),
         style: TextStyle::UiCaption,
         align: TextAlign::LeftEllipsis,
-        color: TEXT_HINT,
+        color: th.text_hint,
     });
     cy + card2_h
 }
@@ -703,6 +940,7 @@ fn render_save_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, cy: i32) -> i3
     let s = ctx.scale();
     let cfg = view.config;
     let ix = ctx.inner_x();
+    let th = theme::current();
 
     let card1_h = pt.card_pad_y * 2 + pt.row_h * 4 + (12.0 * s).round() as i32;
     draw_panel_card(
@@ -735,7 +973,7 @@ fn render_save_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, cy: i32) -> i3
         text: "默认保存目录".into(),
         style: TextStyle::UiBody,
         align: TextAlign::Left,
-        color: TOOLBAR_ICON,
+        color: th.toolbar_icon,
     });
     let dir_rect = PhysicalRect::new(
         ix + lbl_w,
@@ -825,7 +1063,7 @@ fn render_save_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, cy: i32) -> i3
         text: "文件名前缀".into(),
         style: TextStyle::UiBody,
         align: TextAlign::Left,
-        color: TOOLBAR_ICON,
+        color: th.toolbar_icon,
     });
     let prefix_w = (180.0 * s).round() as i32;
     let prefix_rect = PhysicalRect::new(
@@ -860,7 +1098,7 @@ fn render_save_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, cy: i32) -> i3
         text: format!("示例：{sample_name}"),
         style: TextStyle::UiCaption,
         align: TextAlign::LeftEllipsis,
-        color: TEXT_HINT,
+        color: th.text_hint,
     });
     cy + card1_h
 }
@@ -870,6 +1108,7 @@ fn render_ocr_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32) ->
     let s = ctx.scale();
     let cfg = view.config;
     let ix = ctx.inner_x();
+    let th = theme::current();
 
     // 卡片 1：默认 OCR 引擎与实时就绪状态
     let card1_h = pt.card_pad_y * 2 + pt.row_h * 3;
@@ -920,7 +1159,7 @@ fn render_ocr_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32) ->
         text: "当前引擎状态".into(),
         style: TextStyle::UiBody,
         align: TextAlign::Left,
-        color: TOOLBAR_ICON,
+        color: th.toolbar_icon,
     });
     let pill_text = if is_native_direct {
         "● 已就绪（内置直连模式）"
@@ -943,9 +1182,9 @@ fn render_ocr_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32) ->
         pill_rc,
         pill_h as f32 * 0.5,
         if engine_ready {
-            SUCCESS_SOFT
+            th.success_soft
         } else {
-            TOOLBAR_HOVER
+            th.toolbar_hover
         },
     );
     ctx.texts.push(TextRun {
@@ -957,9 +1196,9 @@ fn render_ocr_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32) ->
         style: TextStyle::UiCaption,
         align: TextAlign::Center,
         color: if engine_ready {
-            SUCCESS_TEXT
+            th.success_text
         } else {
-            TEXT_HINT
+            th.text_hint
         },
     });
     cy += card1_h + (22.0 * s).round() as i32;
@@ -1013,7 +1252,7 @@ fn render_ocr_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32) ->
                 text: "自动扫描本机 OCR 组件、运行库目录与同目录桥接程序".into(),
                 style: TextStyle::UiCaption,
                 align: TextAlign::LeftEllipsis,
-                color: TEXT_HINT,
+                color: th.text_hint,
             });
             ctx.draw_row_divider(r2, pt.row_h);
             r2 += pt.row_h;
@@ -1184,13 +1423,13 @@ fn render_ocr_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32) ->
                 rect: test_rc,
             });
             let (hint_text, hint_color) = if view.ai_testing {
-                ("正在向 AI 接口发送握手测试...".to_string(), TEXT_HINT)
+                ("正在向 AI 接口发送握手测试...".to_string(), th.text_hint)
             } else if let Some((ok, msg)) = view.ai_test_status {
-                (msg.clone(), if *ok { SUCCESS_TEXT } else { DANGER })
+                (msg.clone(), if *ok { th.success_text } else { th.danger })
             } else {
                 (
                     "支持手动填写任意兼容地址，同时用于截图识别与翻译".to_string(),
-                    TEXT_HINT,
+                    th.text_hint,
                 )
             };
             ctx.texts.push(TextRun {
@@ -1232,6 +1471,7 @@ fn render_shortcuts_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i
     let s = ctx.scale();
     let cfg = view.config;
     let ix = ctx.inner_x();
+    let th = theme::current();
 
     // 1. 全局快捷键自定义录制卡片
     ctx.texts.push(TextRun {
@@ -1242,7 +1482,7 @@ fn render_shortcuts_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i
         text: "全局快捷键（点击按键框录制，支持 F1~F12 或 Ctrl / Alt / Shift 组合）".into(),
         style: TextStyle::UiBodySemibold,
         align: TextAlign::Left,
-        color: TOOLBAR_ICON,
+        color: th.toolbar_icon,
     });
     cy += (34.0 * s).round() as i32;
 
@@ -1326,7 +1566,7 @@ fn render_shortcuts_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i
             text: (*label).into(),
             style: TextStyle::UiBody,
             align: TextAlign::Left,
-            color: TOOLBAR_ICON,
+            color: th.toolbar_icon,
         });
 
         let is_recording = view.recording_hotkey == Some(*target);
@@ -1389,7 +1629,7 @@ fn render_shortcuts_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i
         text: "截图蒙层、矢量标注与贴图内置快捷键".into(),
         style: TextStyle::UiBodySemibold,
         align: TextAlign::Left,
-        color: TOOLBAR_ICON,
+        color: th.toolbar_icon,
     });
     cy += (34.0 * s).round() as i32;
 
@@ -1445,7 +1685,8 @@ fn render_shortcuts_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i
     let pill_h = (28.0 * s).round() as i32;
     for (idx, &(k, d)) in items.iter().enumerate() {
         let pill = PhysicalRect::new(ix, ry + (row_h - pill_h) / 2, key_w as u32, pill_h as u32);
-        ctx.surface.fill_rounded_rect(pill, 6.0 * s, TOOLTIP_KEY_BG);
+        ctx.surface
+            .fill_rounded_rect(pill, 6.0 * s, th.tooltip_key_bg);
         ctx.texts.push(TextRun {
             x: pill.x,
             y: pill.y,
@@ -1454,7 +1695,7 @@ fn render_shortcuts_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i
             text: k.into(),
             style: TextStyle::UiSemibold,
             align: TextAlign::Center,
-            color: TOOLBAR_ICON,
+            color: th.toolbar_icon,
         });
         ctx.texts.push(TextRun {
             x: pill.right() + (16.0 * s).round() as i32,
@@ -1464,11 +1705,11 @@ fn render_shortcuts_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i
             text: d.into(),
             style: TextStyle::UiBody,
             align: TextAlign::LeftEllipsis,
-            color: TOOLBAR_ICON,
+            color: th.toolbar_icon,
         });
         if idx + 1 < items.len() {
             ctx.surface
-                .fill_rect(ix, ry + row_h - 1, ctx.inner_w(), 1, PANEL_DIVIDER);
+                .fill_rect(ix, ry + row_h - 1, ctx.inner_w(), 1, th.divider);
         }
         ry += row_h;
     }
@@ -1479,6 +1720,7 @@ fn render_about_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, cy: i32) -> i
     let pt = ctx.pt;
     let s = ctx.scale();
     let ix = ctx.inner_x();
+    let th = theme::current();
 
     let card_h = pt.card_pad_y * 2 + pt.row_h * 6;
     draw_panel_card(
@@ -1575,29 +1817,24 @@ fn render_about_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, cy: i32) -> i
         status_left = dl_rc.right() + (12.0 * s).round() as i32;
     }
 
-    let (upd_msg, upd_color) = if view.update_checking {
-        (
-            if view.update_installing {
-                "正在下载并校验安装包..."
-            } else {
-                "正在检查更新..."
-            }
-            .to_string(),
-            TEXT_HINT,
-        )
+    let (upd_msg, upd_color) = if view.update_installing {
+        if let Some((ok, msg, _)) = view.update_status {
+            (msg.clone(), if *ok { th.text_hint } else { th.danger })
+        } else {
+            ("正在下载并校验安装包...".to_string(), th.text_hint)
+        }
+    } else if view.update_checking {
+        ("正在检查更新...".to_string(), th.text_hint)
     } else if let Some((ok, msg, _)) = view.update_status {
-        (msg.clone(), if *ok { SUCCESS_TEXT } else { DANGER })
+        (msg.clone(), if *ok { th.success_text } else { th.danger })
     } else {
         (
-            format!(
-                "通过 {} 检查和下载更新",
-                if view.config.update_source == "github" {
-                    "GitHub"
-                } else {
-                    "CNB 国内源"
-                }
-            ),
-            TEXT_HINT,
+            match view.config.update_source.as_str() {
+                "github" => "通过 GitHub 检查和下载更新".to_string(),
+                "cnb" => "通过 CNB 国内源 检查和下载更新".to_string(),
+                _ => "优先通过 CNB 检查更新，失败自动降级 GitHub".to_string(),
+            },
+            th.text_hint,
         )
     };
     ctx.texts.push(TextRun {
@@ -1617,7 +1854,7 @@ fn render_about_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, cy: i32) -> i
         ctx.surface.fill_rounded_rect(
             PhysicalRect::new(status_left, bar_y, bar_width as u32, bar_h as u32),
             bar_h as f32 / 2.0,
-            PANEL_DIVIDER,
+            th.divider,
         );
         if let Some(progress) = view.download_progress {
             if let Some(total) = progress.total {
@@ -1627,7 +1864,7 @@ fn render_about_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, cy: i32) -> i
                     ctx.surface.fill_rounded_rect(
                         PhysicalRect::new(status_left, bar_y, filled as u32, bar_h as u32),
                         bar_h as f32 / 2.0,
-                        ACCENT,
+                        th.accent,
                     );
                 }
             } else {
@@ -1638,7 +1875,7 @@ fn render_about_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, cy: i32) -> i
                 ctx.surface.fill_rounded_rect(
                     PhysicalRect::new(moving_x, bar_y, moving_width as u32, bar_h as u32),
                     bar_h as f32 / 2.0,
-                    ACCENT,
+                    th.accent,
                 );
             }
         }
