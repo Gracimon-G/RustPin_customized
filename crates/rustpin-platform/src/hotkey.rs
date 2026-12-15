@@ -8,12 +8,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use crate::error::PlatformError;
 
 pub const HOTKEY_CAPTURE_ID: i32 = 1;
-pub const HOTKEY_PIN_ID: i32 = 2;
-pub const HOTKEY_TOGGLE_PINS_ID: i32 = 3;
+pub const HOTKEY_RESTORE_PIN_ID: i32 = 2;
+pub const HOTKEY_SHOW_ALL_PINS_ID: i32 = 3;
 
 pub const DEFAULT_CAPTURE_HOTKEY: &str = "F1";
-pub const DEFAULT_PIN_HOTKEY: &str = "F3";
-pub const DEFAULT_TOGGLE_PINS_HOTKEY: &str = "Shift+F3";
+pub const DEFAULT_RESTORE_PIN_HOTKEY: &str = "F3";
+pub const DEFAULT_SHOW_ALL_PINS_HOTKEY: &str = "Shift+F3";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedHotKey {
@@ -194,18 +194,23 @@ impl HotKeyRegistration {
         Self::register_single(hwnd, HOTKEY_CAPTURE_ID, preferred, DEFAULT_CAPTURE_HOTKEY)
     }
 
-    /// 注册全局剪贴板贴图快捷键（默认 `F3` 或用户自定义快捷键）。
-    pub fn register_pin(hwnd: HWND, preferred: &str) -> Result<Self, PlatformError> {
-        Self::register_single(hwnd, HOTKEY_PIN_ID, preferred, DEFAULT_PIN_HOTKEY)
-    }
-
-    /// 注册全局隐藏/显示全部贴图快捷键（默认 `Shift+F3` 或用户自定义快捷键）。
-    pub fn register_toggle_pins(hwnd: HWND, preferred: &str) -> Result<Self, PlatformError> {
+    /// 注册全局追溯恢复上一次贴图快捷键（默认 `F3` 或用户自定义快捷键）。
+    pub fn register_restore_pin(hwnd: HWND, preferred: &str) -> Result<Self, PlatformError> {
         Self::register_single(
             hwnd,
-            HOTKEY_TOGGLE_PINS_ID,
+            HOTKEY_RESTORE_PIN_ID,
             preferred,
-            DEFAULT_TOGGLE_PINS_HOTKEY,
+            DEFAULT_RESTORE_PIN_HOTKEY,
+        )
+    }
+
+    /// 注册全局显示所有历史/隐藏贴图快捷键（默认 `Shift+F3` 或用户自定义快捷键）。
+    pub fn register_show_all_pins(hwnd: HWND, preferred: &str) -> Result<Self, PlatformError> {
+        Self::register_single(
+            hwnd,
+            HOTKEY_SHOW_ALL_PINS_ID,
+            preferred,
+            DEFAULT_SHOW_ALL_PINS_HOTKEY,
         )
     }
 

@@ -30,11 +30,13 @@ use std::time::Instant;
 use rustpin_capture::capture_desktop;
 use rustpin_core::{CapturedFrame, PhysicalRect};
 use rustpin_platform::{
-    enable_per_monitor_v2, enumerate_monitors, enumerate_visible_windows, save_png_with_dialog,
+    create_start_menu_shortcut, enable_per_monitor_v2, ensure_start_menu_shortcut_on_startup,
+    enumerate_monitors, enumerate_visible_windows, init_app_user_model_id, save_png_with_dialog,
     write_image_to_clipboard, write_text_to_clipboard, HotKeyRegistration, PlatformError,
-    SingleInstance, TrayIcon, CMD_CAPTURE, CMD_EXIT, CMD_HISTORY, CMD_PIN_CLIPBOARD,
-    CMD_RECENT_COLOR_BASE, CMD_RESTORE_PIN, CMD_SETTINGS, CMD_TOGGLE_PINS, CMD_UNTHRU_PINS,
-    HOTKEY_CAPTURE_ID, HOTKEY_PIN_ID, HOTKEY_TOGGLE_PINS_ID, WM_TRAY_ICON,
+    SingleInstance, TrayIcon, CMD_CAPTURE, CMD_CREATE_SHORTCUT, CMD_EXIT, CMD_HISTORY,
+    CMD_PIN_CLIPBOARD, CMD_RECENT_COLOR_BASE, CMD_RESTORE_PIN, CMD_SETTINGS, CMD_TOGGLE_PINS,
+    CMD_UNTHRU_PINS, HOTKEY_CAPTURE_ID, HOTKEY_RESTORE_PIN_ID, HOTKEY_SHOW_ALL_PINS_ID,
+    WM_TRAY_ICON,
 };
 use tracing::{error, info, warn};
 use windows::core::w;
@@ -60,8 +62,8 @@ struct AppController {
     hwnd: HWND,
     tray: TrayIcon,
     capture_hotkey: Option<HotKeyRegistration>,
-    pin_hotkey: Option<HotKeyRegistration>,
-    toggle_pins_hotkey: Option<HotKeyRegistration>,
+    restore_pin_hotkey: Option<HotKeyRegistration>,
+    show_all_pins_hotkey: Option<HotKeyRegistration>,
     overlay: Option<ActiveOverlay>,
     editing_pin: Option<HWND>,
     config: AppConfig,
@@ -76,9 +78,12 @@ impl AppController {
                 .as_ref()
                 .map(|h| h.label().to_string())
                 .unwrap_or_else(|| "未绑定".into()),
-            pin: self.pin_hotkey.as_ref().map(|h| h.label().to_string()),
-            toggle_pins: self
-                .toggle_pins_hotkey
+            restore_pin: self
+                .restore_pin_hotkey
+                .as_ref()
+                .map(|h| h.label().to_string()),
+            show_all_pins: self
+                .show_all_pins_hotkey
                 .as_ref()
                 .map(|h| h.label().to_string()),
         }
@@ -90,8 +95,8 @@ impl AppController {
             .as_ref()
             .map(|h| h.label())
             .unwrap_or("未绑定");
-        match self.pin_hotkey.as_ref().map(|h| h.label()) {
-            Some(p) => format!("RustPin ({cap} / {p})"),
+        match self.restore_pin_hotkey.as_ref().map(|h| h.label()) {
+            Some(r) => format!("RustPin ({cap} / {r})"),
             None => format!("RustPin ({cap})"),
         }
     }
@@ -99,8 +104,8 @@ impl AppController {
     /// 释放旧热键并按当前配置重新注册全局热键，返回冲突提示（如有）。
     fn rebind_hotkeys(&mut self) -> Option<String> {
         self.capture_hotkey = None;
-        self.pin_hotkey = None;
-        self.toggle_pins_hotkey = None;
+        self.restore_pin_hotkey = None;
+        self.show_all_pins_hotkey = None;
 
         let mut any_conflict = false;
         match HotKeyRegistration::register_capture(self.hwnd, &self.config.hotkey_capture) {
@@ -110,17 +115,20 @@ impl AppController {
                 any_conflict = true;
             }
         }
-        match HotKeyRegistration::register_pin(self.hwnd, &self.config.hotkey_pin) {
-            Ok(reg) => self.pin_hotkey = Some(reg),
+        match HotKeyRegistration::register_restore_pin(self.hwnd, &self.config.hotkey_restore_pin) {
+            Ok(reg) => self.restore_pin_hotkey = Some(reg),
             Err(err) => {
-                warn!("failed to bind pin hotkey: {err}");
+                warn!("failed to bind restore-pin hotkey: {err}");
                 any_conflict = true;
             }
         }
-        match HotKeyRegistration::register_toggle_pins(self.hwnd, &self.config.hotkey_toggle_pins) {
-            Ok(reg) => self.toggle_pins_hotkey = Some(reg),
+        match HotKeyRegistration::register_show_all_pins(
+            self.hwnd,
+            &self.config.hotkey_show_all_pins,
+        ) {
+            Ok(reg) => self.show_all_pins_hotkey = Some(reg),
             Err(err) => {
-                warn!("failed to bind toggle-pins hotkey: {err}");
+                warn!("failed to bind show-all-pins hotkey: {err}");
                 any_conflict = true;
             }
         }
@@ -133,8 +141,8 @@ impl AppController {
 
     fn apply_config(&mut self, next: AppConfig) -> (ActiveHotkeys, Option<String>) {
         let hotkeys_changed = self.config.hotkey_capture != next.hotkey_capture
-            || self.config.hotkey_pin != next.hotkey_pin
-            || self.config.hotkey_toggle_pins != next.hotkey_toggle_pins;
+            || self.config.hotkey_restore_pin != next.hotkey_restore_pin
+            || self.config.hotkey_show_all_pins != next.hotkey_show_all_pins;
         let theme_changed =
             self.config.ui_theme != next.ui_theme || self.config.ui_accent != next.ui_accent;
         theme::apply_theme(&next.ui_theme, &next.ui_accent);
@@ -438,9 +446,11 @@ fn acquire_single_instance(after_update: bool) -> Result<SingleInstance, Platfor
 
 fn main() {
     logging::init_logging();
+    init_app_user_model_id();
     enable_per_monitor_v2();
 
     let after_update = std::env::args().any(|a| a == updater::AFTER_UPDATE_ARG);
+    let _started_minimized = std::env::args().any(|a| a == "--minimized");
     let _instance = match acquire_single_instance(after_update) {
         Ok(lock) => lock,
         Err(PlatformError::AlreadyRunning) => {
@@ -490,6 +500,12 @@ fn run_app() -> Result<(), PlatformError> {
     };
 
     let config = AppConfig::load();
+    if config.auto_start {
+        if let Err(err) = config::apply_auto_start(true) {
+            warn!("failed to refresh auto-start registry on startup: {err}");
+        }
+    }
+    ensure_start_menu_shortcut_on_startup();
     theme::apply_theme(&config.ui_theme, &config.ui_accent);
     pin::apply_pin_preferences(
         &config.pin_card_style,
@@ -497,16 +513,17 @@ fn run_app() -> Result<(), PlatformError> {
         config.pin_default_topmost,
     );
     let capture_hotkey = HotKeyRegistration::register_capture(hwnd, &config.hotkey_capture).ok();
-    let pin_hotkey = HotKeyRegistration::register_pin(hwnd, &config.hotkey_pin).ok();
-    let toggle_pins_hotkey =
-        HotKeyRegistration::register_toggle_pins(hwnd, &config.hotkey_toggle_pins).ok();
+    let restore_pin_hotkey =
+        HotKeyRegistration::register_restore_pin(hwnd, &config.hotkey_restore_pin).ok();
+    let show_all_pins_hotkey =
+        HotKeyRegistration::register_show_all_pins(hwnd, &config.hotkey_show_all_pins).ok();
 
     let capture_label = capture_hotkey
         .as_ref()
         .map(|h| h.label())
         .unwrap_or("未绑定");
-    let tooltip = match pin_hotkey.as_ref().map(|h| h.label()) {
-        Some(p) => format!("RustPin ({capture_label} / {p})"),
+    let tooltip = match restore_pin_hotkey.as_ref().map(|h| h.label()) {
+        Some(r) => format!("RustPin ({capture_label} / {r})"),
         None => format!("RustPin ({capture_label})"),
     };
     let tray = TrayIcon::create(hwnd, &tooltip)?;
@@ -517,8 +534,8 @@ fn run_app() -> Result<(), PlatformError> {
         hwnd,
         tray,
         capture_hotkey,
-        pin_hotkey,
-        toggle_pins_hotkey,
+        restore_pin_hotkey,
+        show_all_pins_hotkey,
         overlay: None,
         editing_pin: None,
         config,
@@ -574,13 +591,13 @@ unsafe extern "system" fn controller_wnd_proc(
             }
             match wparam.0 as i32 {
                 HOTKEY_CAPTURE_ID => controller.borrow_mut().start_capture(),
-                HOTKEY_PIN_ID => {
-                    if let Err(err) = crate::pin::pin_from_clipboard() {
-                        error!("failed to pin clipboard: {err}");
+                HOTKEY_RESTORE_PIN_ID => {
+                    if let Err(err) = crate::pin::restore_last_pin() {
+                        error!("failed to restore last pin: {err}");
                     }
                 }
-                HOTKEY_TOGGLE_PINS_ID => {
-                    let _ = crate::pin::toggle_all_pins_visibility();
+                HOTKEY_SHOW_ALL_PINS_ID => {
+                    let _ = crate::pin::show_all_pins();
                 }
                 _ => {}
             }
@@ -627,8 +644,8 @@ unsafe extern "system" fn controller_wnd_proc(
                     TrayIcon::show_context_menu(
                         hwnd,
                         &active.capture,
-                        active.pin.as_deref(),
-                        active.toggle_pins.as_deref(),
+                        active.restore_pin.as_deref(),
+                        active.show_all_pins.as_deref(),
                         crate::pin::are_pins_hidden(),
                         &colors,
                     );
@@ -647,7 +664,9 @@ unsafe extern "system" fn controller_wnd_proc(
                     }
                 }
                 CMD_TOGGLE_PINS => {
-                    let _ = crate::pin::toggle_all_pins_visibility();
+                    if crate::pin::show_all_pins() == 0 {
+                        let _ = crate::pin::toggle_all_pins_visibility();
+                    }
                 }
                 CMD_RESTORE_PIN => {
                     if let Err(err) = crate::pin::restore_last_pin() {
@@ -684,6 +703,20 @@ unsafe extern "system" fn controller_wnd_proc(
                         error!("failed to open settings window: {err}");
                     }
                 }
+                CMD_CREATE_SHORTCUT => match create_start_menu_shortcut() {
+                    Ok(path) => {
+                        toast::show_toast(
+                            "已创建开始菜单快捷方式".into(),
+                            "可在开始菜单搜索或固定到任务栏".into(),
+                            Some(path),
+                            false,
+                        );
+                    }
+                    Err(err) => {
+                        error!("failed to create Start Menu shortcut: {err}");
+                        toast::show_toast("创建快捷方式失败".into(), err.to_string(), None, true);
+                    }
+                },
                 CMD_EXIT => PostQuitMessage(0),
                 _ => {}
             }

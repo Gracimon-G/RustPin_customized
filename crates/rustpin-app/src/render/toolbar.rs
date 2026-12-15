@@ -15,7 +15,7 @@ use crate::icons::{
 };
 use crate::session::{
     CaptureSession, DragMode, PopupLayout, ResizeHandle, ShapeHit, SliderTarget, StylePopover,
-    StyleWidget, ToolbarAction, ToolbarMenu,
+    StyleWidget, TextBoxHit, ToolbarAction, ToolbarMenu,
 };
 use crate::text::{measure_text_width, TextAlign, TextRun, TextStyle};
 use crate::theme::{self, ToolbarTheme, GLASS_BG, GLASS_BORDER, PURE_WHITE, TEXT_PRIMARY};
@@ -122,6 +122,23 @@ pub(super) fn collect_polyline_handle_bounds(
             mon_local,
         );
     }
+}
+
+pub(super) fn collect_text_box_handle_bounds(
+    rect: PhysicalRect,
+    mb: PhysicalRect,
+    scale: f32,
+    mon_local: PhysicalRect,
+    out: &mut Vec<PhysicalRect>,
+) {
+    let pad = (6.0 * scale + 3.0).ceil() as i32;
+    let expanded = PhysicalRect::new(
+        rect.x - mb.x - pad,
+        rect.y - mb.y - pad,
+        (rect.width as i32 + pad * 2).max(1) as u32,
+        (rect.height as i32 + pad * 2).max(1) as u32,
+    );
+    push_clamped(out, expanded, mon_local);
 }
 
 pub(super) fn collect_toolbar_bounds(
@@ -280,7 +297,6 @@ pub(super) fn draw_toolbar(
     let radius = theme.bar_radius;
     let btn_radius = theme.btn_radius;
 
-    surface.draw_soft_shadow(bar_local, radius, (3.0 * scale).round() as i32);
     surface.fill_rounded_rect(bar_local, radius, th.toolbar_bg);
     surface.stroke_rounded_rect(bar_local, radius, theme.border_width, th.border);
 
@@ -377,8 +393,7 @@ pub(super) fn draw_toolbar(
             menu.rect.width,
             menu.rect.height,
         );
-        let menu_radius = 12.0 * scale;
-        surface.draw_soft_shadow(menu_local, menu_radius, (3.5 * scale).round() as i32);
+        let menu_radius = 10.0 * scale;
         let th = theme::current();
         surface.fill_rounded_rect(menu_local, menu_radius, th.toolbar_bg);
         surface.stroke_rounded_rect(menu_local, menu_radius, theme.border_width, th.border);
@@ -493,7 +508,6 @@ pub(super) fn draw_style_bar(
     let radius = 10.0 * scale;
     let swatch_r = 7.0 * scale;
 
-    surface.draw_soft_shadow(bar_local, radius, (2.5 * scale).round() as i32);
     surface.fill_rounded_rect(bar_local, radius, th.toolbar_bg);
     surface.stroke_rounded_rect(bar_local, radius, 1.0, th.border);
 
@@ -1281,7 +1295,6 @@ fn draw_style_popup(
         PopupLayout::LineStyles { rect, items } => {
             let local_pop =
                 PhysicalRect::new(rect.x - mb.x, rect.y - mb.y, rect.width, rect.height);
-            surface.draw_soft_shadow(local_pop, radius, (3.0 * scale).round() as i32);
             surface.fill_rounded_rect(local_pop, radius, th.toolbar_bg);
             surface.stroke_rounded_rect(local_pop, radius, 1.0, th.border);
             for (style, gr) in items {
@@ -1307,7 +1320,6 @@ fn draw_style_popup(
         PopupLayout::ArrowStyles { rect, items } => {
             let local_pop =
                 PhysicalRect::new(rect.x - mb.x, rect.y - mb.y, rect.width, rect.height);
-            surface.draw_soft_shadow(local_pop, radius, (3.0 * scale).round() as i32);
             surface.fill_rounded_rect(local_pop, radius, th.toolbar_bg);
             surface.stroke_rounded_rect(local_pop, radius, 1.0, th.border);
             for (style, gr) in items {
@@ -1333,7 +1345,6 @@ fn draw_style_popup(
         PopupLayout::StepFormats { rect, items } => {
             let local_pop =
                 PhysicalRect::new(rect.x - mb.x, rect.y - mb.y, rect.width, rect.height);
-            surface.draw_soft_shadow(local_pop, radius, (3.0 * scale).round() as i32);
             surface.fill_rounded_rect(local_pop, radius, th.toolbar_bg);
             surface.stroke_rounded_rect(local_pop, radius, 1.0, th.border);
             for (fmt, gr) in items {
@@ -1360,7 +1371,6 @@ fn draw_style_popup(
         PopupLayout::MosaicEffects { rect, items } => {
             let local_pop =
                 PhysicalRect::new(rect.x - mb.x, rect.y - mb.y, rect.width, rect.height);
-            surface.draw_soft_shadow(local_pop, radius, (3.0 * scale).round() as i32);
             surface.fill_rounded_rect(local_pop, radius, th.toolbar_bg);
             surface.stroke_rounded_rect(local_pop, radius, 1.0, th.border);
             for (ef, gr) in items {
@@ -1401,7 +1411,6 @@ fn draw_style_popup(
         } => {
             let local_pop =
                 PhysicalRect::new(rect.x - mb.x, rect.y - mb.y, rect.width, rect.height);
-            surface.draw_soft_shadow(local_pop, radius, (3.0 * scale).round() as i32);
             surface.fill_rounded_rect(local_pop, radius, th.toolbar_bg);
             surface.stroke_rounded_rect(local_pop, radius, 1.0, th.border);
             draw_popover_caret(
@@ -1549,6 +1558,79 @@ pub(super) fn draw_active_shape_handles(
 ) {
     let th = theme::current();
     let Some((kind, rect, corner_radius)) = session.canvas.active_shape() else {
+        if let Some(edit) = &session.canvas.editing_text {
+            let r = edit.rect;
+            if r.intersect(&mb).is_some() {
+                let lx = r.x - mb.x;
+                let ly = r.y - mb.y;
+                let lw = r.width as i32;
+                let lh = r.height as i32;
+                let dash = (4.0 * scale).round().max(3.0) as i32;
+                let gap = (3.0 * scale).round().max(2.0) as i32;
+                let step = dash + gap;
+                let line_c = th.accent;
+                let halo_c = Rgba::new(0xFF, 0xFF, 0xFF, 0xB8);
+
+                // 上下 1px 细虚线控制框
+                let mut sx = 0;
+                while sx < lw {
+                    let seg = (lw - sx).min(dash);
+                    surface.fill_rect(lx + sx, ly, seg, 1, line_c);
+                    surface.fill_rect(lx + sx, ly + lh - 1, seg, 1, line_c);
+                    if sx + seg < lw {
+                        let gseg = (lw - sx - seg).min(gap);
+                        surface.fill_rect(lx + sx + seg, ly, gseg, 1, halo_c);
+                        surface.fill_rect(lx + sx + seg, ly + lh - 1, gseg, 1, halo_c);
+                    }
+                    sx += step;
+                }
+                // 左右 1px 细虚线控制框
+                let mut sy = 0;
+                while sy < lh {
+                    let seg = (lh - sy).min(dash);
+                    surface.fill_rect(lx, ly + sy, 1, seg, line_c);
+                    surface.fill_rect(lx + lw - 1, ly + sy, 1, seg, line_c);
+                    if sy + seg < lh {
+                        let gseg = (lh - sy - seg).min(gap);
+                        surface.fill_rect(lx, ly + sy + seg, 1, gseg, halo_c);
+                        surface.fill_rect(lx + lw - 1, ly + sy + seg, 1, gseg, halo_c);
+                    }
+                    sy += step;
+                }
+
+                // 右侧中点、底部中点与右下角 4px 控制手柄
+                let hovered = session.hit_active_text_box(session.cursor);
+                let radius = (4.0 * scale).max(3.5);
+                let stroke = (1.3 * scale).max(1.2);
+                let handles = [
+                    (
+                        TextBoxHit::ResizeRight,
+                        (r.right() - mb.x) as f32,
+                        (r.y - mb.y) as f32 + r.height as f32 * 0.5,
+                    ),
+                    (
+                        TextBoxHit::ResizeBottom,
+                        (r.x - mb.x) as f32 + r.width as f32 * 0.5,
+                        (r.bottom() - mb.y) as f32,
+                    ),
+                    (
+                        TextBoxHit::ResizeCorner,
+                        (r.right() - mb.x) as f32,
+                        (r.bottom() - mb.y) as f32,
+                    ),
+                ];
+                for (kind, hx, hy) in handles {
+                    let fill = if hovered == Some(kind) {
+                        th.accent
+                    } else {
+                        PURE_WHITE
+                    };
+                    surface.fill_circle(hx, hy, radius, fill);
+                    surface.stroke_circle(hx, hy, radius, stroke, th.accent);
+                }
+            }
+            return;
+        }
         let poly_pts: Option<&[PhysicalPoint]> = session
             .canvas
             .polyline_draft
@@ -1621,7 +1703,6 @@ pub(super) fn draw_active_shape_handles(
                 let bx = (lx.round() as i32 - bw / 2).clamp(8, (mb.width as i32 - bw - 8).max(8));
                 let by = (ly.round() as i32 - bh - (12.0 * scale).round() as i32).max(8);
                 let br = PhysicalRect::new(bx, by, bw as u32, bh as u32);
-                surface.draw_soft_shadow(br, 6.0 * scale, (2.0 * scale).round() as i32);
                 surface.fill_rounded_rect(br, 6.0 * scale, GLASS_BG);
                 surface.stroke_rounded_rect(br, 6.0 * scale, 1.0, GLASS_BORDER);
                 texts.push(TextRun {

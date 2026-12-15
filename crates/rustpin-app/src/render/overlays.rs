@@ -227,7 +227,6 @@ pub(super) fn draw_region_frame(
         };
 
         let pill_rect = PhysicalRect::new(pill_x, pill_y, pill_w as u32, pill_h as u32);
-        surface.draw_soft_shadow(pill_rect, radius, (2.0 * scale).round() as i32);
         surface.fill_rounded_rect(pill_rect, radius, GLASS_BG);
         surface.stroke_rounded_rect(pill_rect, radius, 1.0, GLASS_BORDER);
 
@@ -330,7 +329,7 @@ pub(super) fn compute_shortcut_guide_layout(
         ("方向键", "微调选区（Shift 调大小）"),
         ("Ctrl+A", "全屏选中"),
         ("L / G", "长截图 / 录制视频"),
-        ("T", "识别翻译区域文字"),
+        ("T", "文字识别"),
         ("F2", "贴图"),
         ("Esc / 右键", "取消选区或退出"),
     ];
@@ -437,7 +436,6 @@ pub(super) fn draw_shortcut_guide_with_layout(
     let card_bg = Rgba::new(0x0E, 0x10, 0x14, 0xE6);
     let keycap_bg = Rgba::new(0xF6, 0xF7, 0xF9, 0xFF);
 
-    surface.draw_soft_shadow(panel_rect, radius, (4.0 * scale).round() as i32);
     surface.fill_rounded_rect(panel_rect, radius, card_bg);
     surface.stroke_rounded_rect(panel_rect, radius, 1.0, GLASS_BORDER);
 
@@ -529,7 +527,6 @@ pub(super) fn draw_magnifier(
     let py = panel_rect.y;
     let radius = 10.0 * scale;
 
-    surface.draw_soft_shadow(panel_rect, radius, (4.0 * scale).round() as i32);
     surface.fill_rounded_rect(panel_rect, radius, GLASS_BG);
 
     let loupe_x = px + (panel_w - loupe_size) / 2;

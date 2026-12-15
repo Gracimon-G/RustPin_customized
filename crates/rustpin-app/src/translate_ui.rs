@@ -31,25 +31,25 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::floating_ui::{
-    apply_cursor, apply_window_app_icon, blit_surface_with_texts, draw_modern_button,
-    draw_panel_card, mouse_point, track_mouse_leave, window_scale_factor, ButtonStyle,
-    ButtonVariant, CursorKind, WM_MOUSELEAVE,
+    apply_cursor, apply_window_app_icon, apply_window_theme, blit_surface_with_texts,
+    draw_modern_button, draw_panel_card, mouse_point, track_mouse_leave, window_scale_factor,
+    ButtonStyle, ButtonVariant, CursorKind, WM_MOUSELEAVE,
 };
 use crate::render::Surface;
-use crate::text::{FontSet, TextAlign, TextRun, TextStyle};
+use crate::text::{preferred_ui_font_wide, FontSet, TextAlign, TextRun, TextStyle};
 use crate::theme::{self, PanelTheme};
 
 thread_local! {
     static ACTIVE_TRANSLATE_HWNDS: RefCell<Vec<HWND>> = const { RefCell::new(Vec::new()) };
 }
 
-/// 若当前存在已打开的 OCR / 翻译窗口，主题切换后立即刷新重绘。
+/// 若当前存在已打开的 OCR / 识别窗口，主题切换后立即刷新标题栏与重绘。
 pub fn refresh_theme_if_open() {
     ACTIVE_TRANSLATE_HWNDS.with(|slot| {
         for &hwnd in slot.borrow().iter() {
+            apply_window_theme(hwnd);
             unsafe {
                 let _ = InvalidateRect(hwnd, None, false);
-                let _ = InvalidateRect(HWND::default(), None, false);
             }
         }
     });
@@ -347,6 +347,7 @@ pub fn spawn_translate_window(
         )?
     };
     apply_window_app_icon(hwnd);
+    apply_window_theme(hwnd);
 
     let scale = window_scale_factor(hwnd);
     let mut rc = RECT::default();
@@ -358,7 +359,7 @@ pub fn spawn_translate_window(
 
     let edit_font = unsafe {
         CreateFontW(
-            -(14.5 * scale).round() as i32,
+            -(14.0 * scale).round() as i32,
             0,
             0,
             0,
@@ -371,7 +372,7 @@ pub fn spawn_translate_window(
             CLIP_DEFAULT_PRECIS.0 as u32,
             CLEARTYPE_QUALITY.0 as u32,
             (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
-            w!("Microsoft YaHei UI"),
+            preferred_ui_font_wide(),
         )
     };
     let edit_style = WS_CHILD
@@ -672,7 +673,6 @@ fn render_translate_win(st: &mut TranslateWinState, hdc: HDC) {
     {
         let mut surface = Surface::new(w as usize, h as usize, &mut st.bgra);
         surface.fill_rect(0, 0, w, h, th.canvas_bg);
-        surface.draw_soft_shadow(st.img_rect, 6.0 * s, (3.0 * s).round() as i32);
     }
     blit_scaled_frame(&mut st.bgra, w as usize, h as usize, &st.frame, st.img_rect);
 
@@ -1321,6 +1321,8 @@ unsafe extern "system" fn translate_wnd_proc(
                     st.show_translation_overlay = false;
                     st.select_all();
                     let _ = InvalidateRect(hwnd, None, false);
+                } else if ctrl_down && vk == b'V' as u16 {
+                    let _ = crate::pin::pin_from_clipboard();
                 }
             }
             LRESULT(0)

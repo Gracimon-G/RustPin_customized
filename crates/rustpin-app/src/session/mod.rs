@@ -95,6 +95,15 @@ pub enum PolylineHit {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextBoxHit {
+    ResizeRight,
+    ResizeBottom,
+    ResizeCorner,
+    MoveBorder,
+    InsideText,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DragMode {
     Idle,
     Creating {
@@ -124,6 +133,16 @@ pub enum DragMode {
         index: usize,
     },
     MovingPolyline {
+        grab: PhysicalPoint,
+    },
+    MovingTextBox {
+        origin: PhysicalRect,
+        grab: PhysicalPoint,
+    },
+    ResizingTextBox {
+        resize_w: bool,
+        resize_h: bool,
+        origin: PhysicalRect,
         grab: PhysicalPoint,
     },
     MovingWatermark {
@@ -201,7 +220,7 @@ impl ToolbarAction {
             Self::Undo => ("撤销", &["Ctrl", "Z"]),
             Self::LongScreenshot => ("长截图", &["L"]),
             Self::RecordScreen => ("录屏", &["G"]),
-            Self::Translate => ("翻译", &["T"]),
+            Self::Translate => ("识别", &["T"]),
             Self::Pin => ("贴图", &["F2"]),
             Self::Save => ("保存", &["Ctrl", "S"]),
             Self::Cancel => ("取消", &["Esc"]),
@@ -836,6 +855,8 @@ impl CaptureSession {
                 | DragMode::ResizingShape { .. }
                 | DragMode::MovingPolylineVertex { .. }
                 | DragMode::MovingPolyline { .. }
+                | DragMode::MovingTextBox { .. }
+                | DragMode::ResizingTextBox { .. }
                 | DragMode::MovingWatermark { .. }
                 | DragMode::AdjustingCornerRadius
                 | DragMode::Sliding(_)
@@ -986,9 +1007,92 @@ impl CaptureSession {
         None
     }
 
+    /// 命中检测当前正在编辑的富文本框：右下角缩放控点、右边缘/下边缘拉扯控点、外圈移动边框带以及内部文本输入区。
+    pub fn hit_active_text_box(&self, pt: PhysicalPoint) -> Option<TextBoxHit> {
+        let edit = self.canvas.editing_text.as_ref()?;
+        let r = edit.rect;
+        let corner_x = r.right();
+        let corner_y = r.bottom();
+        let mid_x = r.x + r.width as i32 / 2;
+        let mid_y = r.y + r.height as i32 / 2;
+
+        if (pt.x - corner_x).abs() <= 7 && (pt.y - corner_y).abs() <= 7 {
+            return Some(TextBoxHit::ResizeCorner);
+        }
+        if ((pt.x - corner_x).abs() <= 6 && pt.y >= r.y - 3 && pt.y <= corner_y + 3)
+            || ((pt.x - corner_x).abs() <= 7 && (pt.y - mid_y).abs() <= 7)
+        {
+            return Some(TextBoxHit::ResizeRight);
+        }
+        if ((pt.y - corner_y).abs() <= 6 && pt.x >= r.x - 3 && pt.x <= corner_x + 3)
+            || ((pt.x - mid_x).abs() <= 7 && (pt.y - corner_y).abs() <= 7)
+        {
+            return Some(TextBoxHit::ResizeBottom);
+        }
+
+        let outer_pad = 6;
+        if pt.x >= r.x - outer_pad
+            && pt.x <= corner_x + outer_pad
+            && pt.y >= r.y - outer_pad
+            && pt.y <= corner_y + outer_pad
+        {
+            let inner_pad = 6;
+            if r.width as i32 > inner_pad * 2
+                && r.height as i32 > inner_pad * 2
+                && pt.x >= r.x + inner_pad
+                && pt.x <= corner_x - inner_pad
+                && pt.y >= r.y + inner_pad
+                && pt.y <= corner_y - inner_pad
+            {
+                return Some(TextBoxHit::InsideText);
+            }
+            return Some(TextBoxHit::MoveBorder);
+        }
+        None
+    }
+
     pub fn on_left_down(&mut self, pt: PhysicalPoint) {
         self.cursor = pt;
         self.toolbar_menu = ToolbarMenu::None;
+        if let Some(hit) = self.hit_active_text_box(pt) {
+            if let Some(edit) = self.canvas.editing_text.as_ref() {
+                let origin = edit.rect;
+                self.drag = match hit {
+                    TextBoxHit::ResizeRight => DragMode::ResizingTextBox {
+                        resize_w: true,
+                        resize_h: false,
+                        origin,
+                        grab: pt,
+                    },
+                    TextBoxHit::ResizeBottom => DragMode::ResizingTextBox {
+                        resize_w: false,
+                        resize_h: true,
+                        origin,
+                        grab: pt,
+                    },
+                    TextBoxHit::ResizeCorner => DragMode::ResizingTextBox {
+                        resize_w: true,
+                        resize_h: true,
+                        origin,
+                        grab: pt,
+                    },
+                    TextBoxHit::MoveBorder => DragMode::MovingTextBox { origin, grab: pt },
+                    TextBoxHit::InsideText => DragMode::Idle,
+                };
+                return;
+            }
+        } else if self.canvas.editing_text.is_some() {
+            let had_content = self
+                .canvas
+                .editing_text
+                .as_ref()
+                .is_some_and(|e| !e.text.trim().is_empty());
+            self.canvas.commit_text();
+            if had_content {
+                self.drag = DragMode::Idle;
+                return;
+            }
+        }
         if self.canvas.active_tool == Some(ToolKind::Shape) {
             if let Some((_, shape_rect, _)) = self.canvas.active_shape() {
                 if let Some(hit) = self.hit_active_shape(pt) {
@@ -1048,6 +1152,10 @@ impl CaptureSession {
                 } else if self.canvas.active_tool == Some(ToolKind::Polyline) {
                     self.canvas.click_polyline_point(pt, self.shift_down);
                     self.drag = DragMode::Drawing { anchor: pt };
+                } else if self.canvas.active_tool == Some(ToolKind::Text) {
+                    let bounds = self.selection.unwrap_or_else(|| self.desktop_bounds());
+                    self.canvas.begin_text_box(pt, bounds);
+                    self.drag = DragMode::Idle;
                 } else if self.canvas.active_tool.is_some() {
                     self.canvas.begin_draw(pt);
                     self.drag = DragMode::Drawing { anchor: pt };
@@ -1116,11 +1224,16 @@ impl CaptureSession {
             }
             DragMode::Moving { origin, grab } => {
                 let moved = origin.translated(pt.x - grab.x, pt.y - grab.y);
-                self.selection = Some(moved.clamp_within(&bounds));
+                let next = moved.clamp_within(&bounds);
+                self.selection = Some(next);
+                self.canvas.sync_active_text_bounds(next);
             }
             DragMode::Resizing { handle, origin } => {
                 let resized = resize_rect(origin, handle, pt);
                 self.selection = resized.intersect(&bounds);
+                if let Some(sel) = self.selection {
+                    self.canvas.sync_active_text_bounds(sel);
+                }
             }
             DragMode::Drawing { anchor } => {
                 if self.canvas.active_tool == Some(ToolKind::Polyline) {
@@ -1183,6 +1296,24 @@ impl CaptureSession {
                     clamp_bounds,
                 );
             }
+            DragMode::MovingTextBox { origin, grab } => {
+                self.canvas
+                    .move_active_text_box(origin, pt.x - grab.x, pt.y - grab.y);
+            }
+            DragMode::ResizingTextBox {
+                resize_w,
+                resize_h,
+                origin,
+                grab,
+            } => {
+                self.canvas.resize_active_text_box(
+                    origin,
+                    resize_w,
+                    resize_h,
+                    pt.x - grab.x,
+                    pt.y - grab.y,
+                );
+            }
             DragMode::MovingWatermark {
                 origin_offset,
                 grab,
@@ -1241,6 +1372,8 @@ impl CaptureSession {
                 | DragMode::ResizingShape { .. }
                 | DragMode::MovingPolylineVertex { .. }
                 | DragMode::MovingPolyline { .. }
+                | DragMode::MovingTextBox { .. }
+                | DragMode::ResizingTextBox { .. }
                 | DragMode::MovingWatermark { .. }
                 | DragMode::AdjustingCornerRadius
                 | DragMode::MovingColorPicker { .. }

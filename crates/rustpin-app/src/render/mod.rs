@@ -25,7 +25,7 @@ use crate::canvas::{
 use crate::color_picker::{PickerColorFormat, PickerFocus, PickerHit};
 use crate::session::{
     CaptureSession, ColorFormat, DragMode, PopupLayout, ShapeHit, StylePopover, StyleWidget,
-    ToolbarAction, ToolbarMenu,
+    TextBoxHit, ToolbarAction, ToolbarMenu,
 };
 use crate::text::TextRun;
 
@@ -38,7 +38,8 @@ use self::overlays::{
 };
 use self::toolbar::{
     collect_active_shape_bounds, collect_polyline_handle_bounds, collect_style_bar_bounds,
-    collect_toolbar_bounds, draw_active_shape_handles, draw_style_bar, draw_toolbar,
+    collect_text_box_handle_bounds, collect_toolbar_bounds, draw_active_shape_handles,
+    draw_style_bar, draw_toolbar,
 };
 /// 预计算单块显示器的压暗底图，原始高亮像素直接从 `session.snapshot` 零拷贝读取，
 /// 兼顾高刷屏拖拽纯 memcpy 流畅度与较低截屏峰值内存（省去一整份全屏原图副本）。
@@ -127,6 +128,11 @@ enum LayerKey {
     PolylineHandles {
         points: Vec<PhysicalPoint>,
         is_draft: bool,
+    },
+    TextBoxHandles {
+        rect: PhysicalRect,
+        hovered: Option<TextBoxHit>,
+        dragging: bool,
     },
     Toolbar {
         bar_rect: PhysicalRect,
@@ -387,6 +393,26 @@ pub fn render_monitor_incremental(
                 mon_local,
                 &mut curr_rects[LAYER_SHAPE_HANDLES],
             );
+        } else if let Some(edit) = &session.canvas.editing_text {
+            if edit.rect.intersect(&mb).is_some() {
+                let hovered = session.hit_active_text_box(session.cursor);
+                let dragging = matches!(
+                    session.drag,
+                    DragMode::MovingTextBox { .. } | DragMode::ResizingTextBox { .. }
+                );
+                curr_keys[LAYER_SHAPE_HANDLES] = LayerKey::TextBoxHandles {
+                    rect: edit.rect,
+                    hovered,
+                    dragging,
+                };
+                collect_text_box_handle_bounds(
+                    edit.rect,
+                    mb,
+                    scale,
+                    mon_local,
+                    &mut curr_rects[LAYER_SHAPE_HANDLES],
+                );
+            }
         } else if let Some(pts) = session.canvas.active_polyline() {
             curr_keys[LAYER_SHAPE_HANDLES] = LayerKey::PolylineHandles {
                 points: pts.to_vec(),

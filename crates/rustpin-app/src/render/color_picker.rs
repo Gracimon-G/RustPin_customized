@@ -82,11 +82,10 @@ pub(super) fn draw_color_picker(
     let radius = 10.0 * s;
     let btn_r = 6.0 * s;
 
-    // 1. 主窗口投影、白底与浅灰标题栏
-    surface.draw_soft_shadow(panel, radius, (4.0 * s).round() as i32);
+    // 1. 主窗口背景与极简 1px 细线边框
     let th = theme::current();
     surface.fill_rounded_rect(panel, radius, th.surface);
-    draw_top_rounded_header(surface, header, radius, th.canvas_bg);
+    draw_top_rounded_header(surface, header, radius, th.header_bg);
     surface.stroke_rounded_rect(panel, radius, 1.0, th.border);
 
     // 标题栏左侧迷你品牌徽章与「选择颜色」标题
@@ -352,7 +351,6 @@ pub(super) fn draw_color_picker(
     if let Some(menu_g) = layout.format_menu_rect {
         let menu = to_local(menu_g, mb);
         let menu_r = 8.0 * s;
-        surface.draw_soft_shadow(menu, menu_r, (3.0 * s).round() as i32);
         surface.fill_rounded_rect(menu, menu_r, th.surface);
         surface.stroke_rounded_rect(menu, menu_r, 1.0, th.border);
         for (fmt, item_g) in layout.format_menu_items {

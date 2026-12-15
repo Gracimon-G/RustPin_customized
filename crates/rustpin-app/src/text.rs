@@ -2,10 +2,11 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::mem::size_of;
 use std::ptr::null_mut;
+use std::sync::OnceLock;
 
 use rustpin_core::{PhysicalRect, Rgba};
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{COLORREF, RECT};
+use windows::Win32::Foundation::{BOOL, COLORREF, RECT};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_IGNORE, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F,
 };
@@ -16,14 +17,14 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_RENDER_TARGET_USAGE_NONE, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
 use windows::Win32::Graphics::DirectWrite::{
-    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
-    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_ITALIC, DWRITE_FONT_STYLE_NORMAL,
-    DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_NORMAL,
-    DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-    DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_PIXEL_GEOMETRY_FLAT,
-    DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC, DWRITE_TEXT_ALIGNMENT_CENTER,
-    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
-    DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
+    DWriteCreateFactory, IDWriteFactory, IDWriteFontCollection, IDWriteTextFormat,
+    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_ITALIC,
+    DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_BOLD,
+    DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+    DWRITE_HIT_TEST_METRICS, DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+    DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_PIXEL_GEOMETRY_FLAT, DWRITE_RENDERING_MODE_NATURAL,
+    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TRIMMING,
+    DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
@@ -31,15 +32,56 @@ use windows::Win32::Graphics::Gdi::{
     GetCurrentObject, GetObjectW, SelectObject, SetBkMode, SetTextColor, ANTIALIASED_QUALITY,
     BACKGROUND_MODE, BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLIP_DEFAULT_PRECIS,
     DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOCLIP,
-    DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, FW_NORMAL, FW_SEMIBOLD, HDC, HFONT, OBJ_BITMAP,
+    DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, FW_MEDIUM, FW_NORMAL, HDC, HFONT, OBJ_BITMAP,
     OUT_DEFAULT_PRECIS, TRANSPARENT,
 };
 
 use crate::theme::{
     FONT_MONO_FAMILY, FONT_SIZE_MONO_REGULAR, FONT_SIZE_MONO_SEMIBOLD, FONT_SIZE_UI_BODY,
     FONT_SIZE_UI_CAPTION, FONT_SIZE_UI_REGULAR, FONT_SIZE_UI_SEMIBOLD, FONT_SIZE_UI_TITLE,
-    FONT_SIZE_UI_VALUE, FONT_UI_FAMILY,
+    FONT_SIZE_UI_VALUE, FONT_UI_FAMILY, FONT_UI_VARIABLE_FAMILY,
 };
+
+static PREFERRED_UI_FAMILY: OnceLock<&'static str> = OnceLock::new();
+
+/// 返回当前系统最优极简 UI 无衬线字体族：Windows 11 优先 `Segoe UI Variable Text`（CJK 自动回退微软雅黑 UI），
+/// 旧版 Windows 无缝回退 `Microsoft YaHei UI`，避免强行合成伪粗体。
+pub fn preferred_ui_font_family() -> &'static str {
+    PREFERRED_UI_FAMILY.get_or_init(|| unsafe {
+        if let Ok(dwrite) = DWriteCreateFactory::<IDWriteFactory>(DWRITE_FACTORY_TYPE_SHARED) {
+            let mut collection: Option<IDWriteFontCollection> = None;
+            if dwrite
+                .GetSystemFontCollection(&mut collection, false)
+                .is_ok()
+            {
+                if let Some(col) = collection {
+                    let mut idx = 0u32;
+                    let mut exists = BOOL(0);
+                    let wide: Vec<u16> = FONT_UI_VARIABLE_FAMILY
+                        .encode_utf16()
+                        .chain(std::iter::once(0))
+                        .collect();
+                    if col
+                        .FindFamilyName(PCWSTR(wide.as_ptr()), &mut idx, &mut exists)
+                        .is_ok()
+                        && exists.as_bool()
+                    {
+                        return FONT_UI_VARIABLE_FAMILY;
+                    }
+                }
+            }
+        }
+        FONT_UI_FAMILY
+    })
+}
+
+pub fn preferred_ui_font_wide() -> PCWSTR {
+    if preferred_ui_font_family() == FONT_UI_VARIABLE_FAMILY {
+        w!("Segoe UI Variable Text")
+    } else {
+        w!("Microsoft YaHei UI")
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TextStyle {
@@ -86,46 +128,47 @@ impl TextStyle {
     #[inline]
     fn spec(self, scale: f32) -> (&'static str, f32, DWRITE_FONT_WEIGHT) {
         let s = scale.clamp(1.0, 3.0);
+        let ui_family = preferred_ui_font_family();
         match self {
             Self::UiTitle => (
-                FONT_UI_FAMILY,
+                ui_family,
                 (FONT_SIZE_UI_TITLE * s).max(10.0),
-                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                DWRITE_FONT_WEIGHT_MEDIUM,
             ),
             Self::UiBody => (
-                FONT_UI_FAMILY,
+                ui_family,
                 (FONT_SIZE_UI_BODY * s).max(10.0),
                 DWRITE_FONT_WEIGHT_NORMAL,
             ),
             Self::UiBodySemibold => (
-                FONT_UI_FAMILY,
+                ui_family,
                 (FONT_SIZE_UI_BODY * s).max(10.0),
-                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                DWRITE_FONT_WEIGHT_MEDIUM,
             ),
             Self::UiRegular => (
-                FONT_UI_FAMILY,
+                ui_family,
                 (FONT_SIZE_UI_REGULAR * s).max(10.0),
                 DWRITE_FONT_WEIGHT_NORMAL,
             ),
             Self::UiSemibold => (
-                FONT_UI_FAMILY,
+                ui_family,
                 (FONT_SIZE_UI_SEMIBOLD * s).max(10.0),
-                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                DWRITE_FONT_WEIGHT_MEDIUM,
             ),
             Self::UiValue => (
-                FONT_UI_FAMILY,
+                ui_family,
                 (FONT_SIZE_UI_VALUE * s).max(10.0),
-                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                DWRITE_FONT_WEIGHT_MEDIUM,
             ),
             Self::UiCaption => (
-                FONT_UI_FAMILY,
+                ui_family,
                 (FONT_SIZE_UI_CAPTION * s).max(9.5),
                 DWRITE_FONT_WEIGHT_NORMAL,
             ),
             Self::MonoSemibold => (
                 FONT_MONO_FAMILY,
                 (FONT_SIZE_MONO_SEMIBOLD * s).max(10.0),
-                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                DWRITE_FONT_WEIGHT_MEDIUM,
             ),
             Self::MonoRegular => (
                 FONT_MONO_FAMILY,
@@ -194,13 +237,13 @@ impl DwriteEngine {
             };
             let dc_rt = d2d.CreateDCRenderTarget(&props).ok()?;
             dc_rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-            // 对称二维灰度抗锯齿 + 合理伽马与增强对比度：深色玻璃卡片与白底卡片均清晰柔和、无 RGB 彩边。
+            // 克制对比度 + NATURAL 模式：非整数缩放下笔画边缘锐利干净，无伪粗体晕染糊感。
             if let Ok(params) = dwrite.CreateCustomRenderingParams(
-                1.8,
-                0.5,
+                1.4,
+                0.1,
                 0.0,
                 DWRITE_PIXEL_GEOMETRY_FLAT,
-                DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC,
+                DWRITE_RENDERING_MODE_NATURAL,
             ) {
                 dc_rt.SetTextRenderingParams(&params);
             }
@@ -372,6 +415,255 @@ pub fn measure_text_width(text: &str, style: TextStyle, scale: f32) -> f32 {
 }
 
 /// 借助 DirectWrite 离屏灰度抗锯齿渲染中文/英文/序号遮罩，彻底避免 ClearType 子像素彩边膨胀发胖。
+/// 带光标/基线锚点的文字遮罩：绘制时将左上角置于 `(content_x - anchor_x, content_y - anchor_y)`。
+pub struct TextMask {
+    pub alpha: Vec<u8>,
+    pub width: usize,
+    pub height: usize,
+    pub anchor_x: i32,
+    pub anchor_y: i32,
+}
+
+/// 自动换行富文本框的精确排版与插入点度量（编辑态预览与光栅化共享同一 DirectWrite 引擎）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WrappedTextMetrics {
+    pub content_w: i32,
+    pub content_h: i32,
+    pub caret_x: i32,
+    pub caret_y: i32,
+    pub caret_h: i32,
+}
+
+/// 在给定 `wrap_width` 下测量自动换行文本的宽高与末尾光标位置（供交互式文本框自适应扩展高度与 IME 定位）。
+pub fn measure_wrapped_text(
+    text: &str,
+    wrap_width: i32,
+    font_px: i32,
+    bold: bool,
+    italic: bool,
+) -> WrappedTextMetrics {
+    let font_size = font_px.max(10) as f32;
+    let fallback_line_h = (font_size * 1.35).ceil() as i32;
+    let max_w = wrap_width.max(16) as f32;
+    let wide: Vec<u16> = text.encode_utf16().collect();
+
+    with_dwrite(|eng| unsafe {
+        let weight = if bold {
+            DWRITE_FONT_WEIGHT_SEMI_BOLD
+        } else {
+            DWRITE_FONT_WEIGHT_NORMAL
+        };
+        let fmt = eng.create_format(
+            FONT_UI_FAMILY,
+            font_size,
+            weight,
+            italic,
+            TextAlign::Left,
+            true,
+        )?;
+        if wide.is_empty() {
+            let space: [u16; 1] = [b'A' as u16];
+            let line_h = eng
+                .dwrite
+                .CreateTextLayout(&space, &fmt, max_w, 4096.0)
+                .ok()
+                .and_then(|layout| {
+                    let mut m = Default::default();
+                    layout.GetMetrics(&mut m).ok()?;
+                    Some(m.height.ceil() as i32)
+                })
+                .unwrap_or(fallback_line_h)
+                .max(12);
+            return Some(WrappedTextMetrics {
+                content_w: 0,
+                content_h: line_h,
+                caret_x: 0,
+                caret_y: 0,
+                caret_h: line_h,
+            });
+        }
+
+        let layout = eng
+            .dwrite
+            .CreateTextLayout(&wide, &fmt, max_w, 4096.0)
+            .ok()?;
+        let mut metrics = Default::default();
+        layout.GetMetrics(&mut metrics).ok()?;
+
+        let mut cx = 0.0f32;
+        let mut cy = 0.0f32;
+        let mut hit = DWRITE_HIT_TEST_METRICS::default();
+        let caret = if layout
+            .HitTestTextPosition(wide.len() as u32, false, &mut cx, &mut cy, &mut hit)
+            .is_ok()
+        {
+            (
+                cx.round() as i32,
+                cy.round() as i32,
+                hit.height.ceil().max(font_size) as i32,
+            )
+        } else {
+            (
+                metrics
+                    .widthIncludingTrailingWhitespace
+                    .max(metrics.width)
+                    .round() as i32,
+                0,
+                fallback_line_h,
+            )
+        };
+
+        let content_h = metrics.height.ceil().max((caret.1 + caret.2) as f32) as i32;
+        Some(WrappedTextMetrics {
+            content_w: metrics
+                .widthIncludingTrailingWhitespace
+                .max(metrics.width)
+                .ceil() as i32,
+            content_h: content_h.max(fallback_line_h),
+            caret_x: caret.0.clamp(0, wrap_width.max(16)),
+            caret_y: caret.1.max(0),
+            caret_h: caret.2.max(12),
+        })
+    })
+    .flatten()
+    .unwrap_or(WrappedTextMetrics {
+        content_w: 0,
+        content_h: fallback_line_h,
+        caret_x: 0,
+        caret_y: 0,
+        caret_h: fallback_line_h,
+    })
+}
+
+/// 按给定 `wrap_width` 自动换行光栅化文本遮罩；`(anchor_x, anchor_y)` 锁定在文本区左上角 `(0, 0)`，
+/// 确保实时编辑预览与确认提交光栅化逐像素完全重合。
+pub fn rasterize_wrapped_text_mask(
+    text: &str,
+    wrap_width: i32,
+    font_px: i32,
+    bold: bool,
+    italic: bool,
+) -> Option<TextMask> {
+    let wide: Vec<u16> = text.encode_utf16().collect();
+    if wide.is_empty() {
+        return None;
+    }
+
+    with_dwrite(|eng| unsafe {
+        let font_size = font_px.max(10) as f32;
+        let max_w = wrap_width.max(16) as f32;
+        let weight = if bold {
+            DWRITE_FONT_WEIGHT_SEMI_BOLD
+        } else {
+            DWRITE_FONT_WEIGHT_NORMAL
+        };
+        let fmt = eng.create_format(
+            FONT_UI_FAMILY,
+            font_size,
+            weight,
+            italic,
+            TextAlign::Left,
+            true,
+        )?;
+        let layout = eng
+            .dwrite
+            .CreateTextLayout(&wide, &fmt, max_w, 4096.0)
+            .ok()?;
+        let mut metrics = Default::default();
+        layout.GetMetrics(&mut metrics).ok()?;
+        let overhang = layout.GetOverhangMetrics().unwrap_or_default();
+
+        let pad_left = overhang.left.max(-metrics.left).max(0.0).ceil() as i32 + 2;
+        let pad_top = overhang.top.max(-metrics.top).max(0.0).ceil() as i32 + 2;
+        let pad_right = overhang.right.max(0.0).ceil() as i32 + 3;
+        let pad_bottom = overhang.bottom.max(0.0).ceil() as i32 + 2;
+
+        let content_right = (metrics.left.max(0.0)
+            + metrics.widthIncludingTrailingWhitespace.max(metrics.width))
+        .ceil() as i32;
+        let content_bottom = (metrics.top.max(0.0) + metrics.height).ceil() as i32;
+        let w = (content_right + pad_left + pad_right).clamp(4, 4096);
+        let h = (content_bottom + pad_top + pad_bottom).clamp(4, 4096);
+
+        let dc = CreateCompatibleDC(HDC::default());
+        if dc.is_invalid() {
+            return None;
+        }
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let mut bits = null_mut();
+        let result = if let Ok(bmp) = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
+        {
+            let prev_bmp = SelectObject(dc, bmp);
+            let slice = std::slice::from_raw_parts_mut(bits as *mut u8, (w * h * 4) as usize);
+            for px in slice.as_chunks_mut::<4>().0 {
+                *px = [0, 0, 0, 255];
+            }
+
+            let subrect = RECT {
+                left: 0,
+                top: 0,
+                right: w,
+                bottom: h,
+            };
+            let ok = eng.dc_rt.BindDC(dc, &subrect).is_ok();
+            if ok {
+                eng.dc_rt.BeginDraw();
+                eng.brush.SetColor(&D2D1_COLOR_F {
+                    r: 1.0,
+                    g: 1.0,
+                    b: 1.0,
+                    a: 1.0,
+                });
+                eng.dc_rt.DrawTextLayout(
+                    D2D_POINT_2F {
+                        x: pad_left as f32,
+                        y: pad_top as f32,
+                    },
+                    &layout,
+                    &eng.brush,
+                    D2D1_DRAW_TEXT_OPTIONS_NONE,
+                );
+                let _ = eng.dc_rt.EndDraw(None, None);
+            }
+
+            let mut alpha = vec![0u8; (w * h) as usize];
+            for (dst, &[b, g, r, _]) in alpha.iter_mut().zip(slice.as_chunks::<4>().0.iter()) {
+                *dst = ((r as u32 + g as u32 * 2 + b as u32) >> 2) as u8;
+            }
+
+            SelectObject(dc, prev_bmp);
+            let _ = DeleteObject(bmp);
+
+            Some(TextMask {
+                alpha,
+                width: w as usize,
+                height: h as usize,
+                anchor_x: pad_left,
+                anchor_y: pad_top,
+            })
+        } else {
+            None
+        };
+
+        let _ = DeleteDC(dc);
+        result
+    })
+    .flatten()
+}
+
+/// 将单行文本通过 DirectWrite 灰度抗锯齿光栅化为 Alpha 遮罩（供标注、文字水印等矢量渲染复用）。
 pub fn rasterize_text_mask(
     text: &str,
     font_px: i32,
@@ -515,12 +807,12 @@ pub fn measure_multiline_text(
     }
     with_dwrite(|eng| unsafe {
         let weight = if semibold {
-            DWRITE_FONT_WEIGHT_SEMI_BOLD
+            DWRITE_FONT_WEIGHT_MEDIUM
         } else {
             DWRITE_FONT_WEIGHT_NORMAL
         };
         let fmt = eng.create_format(
-            FONT_UI_FAMILY,
+            preferred_ui_font_family(),
             font_px,
             weight,
             false,
@@ -564,12 +856,12 @@ pub fn draw_multiline_text(
     let wide: Vec<u16> = text.encode_utf16().collect();
     let _ = with_dwrite(|eng| unsafe {
         let weight = if semibold {
-            DWRITE_FONT_WEIGHT_SEMI_BOLD
+            DWRITE_FONT_WEIGHT_MEDIUM
         } else {
             DWRITE_FONT_WEIGHT_NORMAL
         };
         let Some(fmt) = eng.create_format(
-            FONT_UI_FAMILY,
+            preferred_ui_font_family(),
             font_px,
             weight,
             false,
@@ -725,8 +1017,8 @@ impl FontSet {
         let gdi_fallback = if dwrite_formats.is_none() {
             Some(std::array::from_fn(|i| {
                 let (family, size, weight) = TextStyle::ALL[i].spec(s);
-                let gdi_weight = if weight == DWRITE_FONT_WEIGHT_SEMI_BOLD {
-                    FW_SEMIBOLD.0 as i32
+                let gdi_weight = if weight == DWRITE_FONT_WEIGHT_MEDIUM {
+                    FW_MEDIUM.0 as i32
                 } else {
                     FW_NORMAL.0 as i32
                 };
