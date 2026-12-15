@@ -30,6 +30,7 @@ pub const CMD_UNTHRU_PINS: usize = 1005;
 pub const CMD_HISTORY: usize = 1006;
 pub const CMD_SETTINGS: usize = 1007;
 pub const CMD_TOGGLE_PINS: usize = 1008;
+pub const CMD_CREATE_SHORTCUT: usize = 1009;
 pub const CMD_RECENT_COLOR_BASE: usize = 1100;
 
 pub struct TrayIcon {
@@ -85,8 +86,8 @@ impl TrayIcon {
     pub fn show_context_menu(
         hwnd: HWND,
         capture_hotkey: &str,
-        pin_hotkey: Option<&str>,
-        toggle_pins_hotkey: Option<&str>,
+        restore_pin_hotkey: Option<&str>,
+        show_all_pins_hotkey: Option<&str>,
         pins_hidden: bool,
         recent_colors: &[String],
     ) {
@@ -98,27 +99,28 @@ impl TrayIcon {
             let capture_label: Vec<u16> = format!("截图 ({capture_hotkey})\0")
                 .encode_utf16()
                 .collect();
-            let pin_label: Vec<u16> = match pin_hotkey {
-                Some(k) => format!("剪贴板贴图 ({k})\0"),
-                None => "剪贴板贴图\0".into(),
+            let pin_label: Vec<u16> = "剪贴板贴图 (焦点态 Ctrl+V)\0".encode_utf16().collect();
+            let restore_label: Vec<u16> = match restore_pin_hotkey {
+                Some(k) => format!("追溯恢复上一次贴图 ({k})\0"),
+                None => "追溯恢复上一次贴图\0".into(),
             }
             .encode_utf16()
             .collect();
             let toggle_title = if pins_hidden {
-                "显示全部贴图"
+                "显示全部历史 / 隐藏贴图"
             } else {
-                "隐藏全部贴图"
+                "显示全部历史贴图 / 唤醒"
             };
-            let toggle_label: Vec<u16> = match toggle_pins_hotkey {
+            let show_all_label: Vec<u16> = match show_all_pins_hotkey {
                 Some(k) => format!("{toggle_title} ({k})\0"),
                 None => format!("{toggle_title}\0"),
             }
             .encode_utf16()
             .collect();
-            let restore_label: Vec<u16> = "恢复上次关闭的贴图\0".encode_utf16().collect();
             let unthru_label: Vec<u16> = "取消所有贴图鼠标穿透\0".encode_utf16().collect();
             let history_label: Vec<u16> = "截图历史...\0".encode_utf16().collect();
             let settings_label: Vec<u16> = "设置中心...\0".encode_utf16().collect();
+            let shortcut_label: Vec<u16> = "创建开始菜单快捷方式\0".encode_utf16().collect();
             let exit_label: Vec<u16> = "退出\0".encode_utf16().collect();
 
             let _ = AppendMenuW(menu, MF_STRING, CMD_CAPTURE, PCWSTR(capture_label.as_ptr()));
@@ -131,14 +133,14 @@ impl TrayIcon {
             let _ = AppendMenuW(
                 menu,
                 MF_STRING,
-                CMD_TOGGLE_PINS,
-                PCWSTR(toggle_label.as_ptr()),
+                CMD_RESTORE_PIN,
+                PCWSTR(restore_label.as_ptr()),
             );
             let _ = AppendMenuW(
                 menu,
                 MF_STRING,
-                CMD_RESTORE_PIN,
-                PCWSTR(restore_label.as_ptr()),
+                CMD_TOGGLE_PINS,
+                PCWSTR(show_all_label.as_ptr()),
             );
             let _ = AppendMenuW(
                 menu,
@@ -173,6 +175,12 @@ impl TrayIcon {
                 MF_STRING,
                 CMD_SETTINGS,
                 PCWSTR(settings_label.as_ptr()),
+            );
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING,
+                CMD_CREATE_SHORTCUT,
+                PCWSTR(shortcut_label.as_ptr()),
             );
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             let _ = AppendMenuW(menu, MF_STRING, CMD_EXIT, PCWSTR(exit_label.as_ptr()));

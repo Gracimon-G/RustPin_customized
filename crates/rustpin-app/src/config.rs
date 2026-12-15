@@ -1,7 +1,5 @@
 use std::fs;
-use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rustpin_core::{PhysicalRect, Rgba};
@@ -15,10 +13,6 @@ use crate::canvas::{
     ArrowStyle, LineStyle, MosaicEffect, ShapeKind, StepFormat, StrokeMode, COLOR_PALETTE,
     PALETTE_LEN,
 };
-
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-const RUN_REG_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
-const RUN_VALUE_NAME: &str = "RustPin";
 
 /// 标注工具样式持久化偏好（粗细、颜色、线型、箭头、圆角、字号、序号、马赛克、水印与子工具记忆）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -118,8 +112,8 @@ pub struct AppConfig {
     pub default_window_snap: bool,
     pub history_limit: usize,
     pub hotkey_capture: String,
-    pub hotkey_pin: String,
-    pub hotkey_toggle_pins: String,
+    pub hotkey_restore_pin: String,
+    pub hotkey_show_all_pins: String,
     pub recent_colors: Vec<String>,
     pub last_selection: Option<PhysicalRect>,
     pub annotation: AnnotationPrefs,
@@ -154,8 +148,8 @@ impl Default for AppConfig {
             default_window_snap: false,
             history_limit: 50,
             hotkey_capture: String::new(),
-            hotkey_pin: String::new(),
-            hotkey_toggle_pins: String::new(),
+            hotkey_restore_pin: String::new(),
+            hotkey_show_all_pins: String::new(),
             recent_colors: Vec::new(),
             last_selection: None,
             annotation: AnnotationPrefs::default(),
@@ -363,12 +357,12 @@ impl AppConfig {
             escape_toml(&self.hotkey_capture)
         ));
         out.push_str(&format!(
-            "hotkey_pin = \"{}\"\n",
-            escape_toml(&self.hotkey_pin)
+            "hotkey_restore_pin = \"{}\"\n",
+            escape_toml(&self.hotkey_restore_pin)
         ));
         out.push_str(&format!(
-            "hotkey_toggle_pins = \"{}\"\n",
-            escape_toml(&self.hotkey_toggle_pins)
+            "hotkey_show_all_pins = \"{}\"\n",
+            escape_toml(&self.hotkey_show_all_pins)
         ));
         if !self.recent_colors.is_empty() {
             out.push_str(&format!(
@@ -518,10 +512,7 @@ impl AppConfig {
                 }
                 "ui_theme" => {
                     let s = unescape_toml(val);
-                    if matches!(
-                        s.as_str(),
-                        "solarized_light" | "office_light" | "slate_light"
-                    ) {
+                    if matches!(s.as_str(), "solarized_light" | "office_light") {
                         cfg.ui_theme = s;
                     }
                 }
@@ -579,8 +570,10 @@ impl AppConfig {
                 "ai_ocr_model" => cfg.ai_ocr_model = unescape_toml(val),
                 "ai_ocr_api_key" => cfg.ai_ocr_api_key = unescape_toml(val),
                 "hotkey_capture" => cfg.hotkey_capture = unescape_toml(val),
-                "hotkey_pin" => cfg.hotkey_pin = unescape_toml(val),
-                "hotkey_toggle_pins" => cfg.hotkey_toggle_pins = unescape_toml(val),
+                "hotkey_restore_pin" => cfg.hotkey_restore_pin = unescape_toml(val),
+                "hotkey_show_all_pins" | "hotkey_toggle_pins" => {
+                    cfg.hotkey_show_all_pins = unescape_toml(val);
+                }
                 "recent_colors" => {
                     let s = unescape_toml(val);
                     cfg.recent_colors = s
@@ -766,33 +759,7 @@ impl AppConfig {
 
 /// 同步 Windows 当前用户开机自启注册表项。
 pub fn apply_auto_start(enabled: bool) -> std::io::Result<()> {
-    if enabled {
-        let exe = std::env::current_exe()?;
-        let exe_str = format!("\"{}\"", exe.display());
-        let status = Command::new("reg")
-            .args([
-                "add",
-                RUN_REG_KEY,
-                "/v",
-                RUN_VALUE_NAME,
-                "/t",
-                "REG_SZ",
-                "/d",
-                &exe_str,
-                "/f",
-            ])
-            .creation_flags(CREATE_NO_WINDOW)
-            .status()?;
-        if !status.success() {
-            return Err(std::io::Error::other("reg add failed"));
-        }
-    } else {
-        let _ = Command::new("reg")
-            .args(["delete", RUN_REG_KEY, "/v", RUN_VALUE_NAME, "/f"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .status();
-    }
-    Ok(())
+    rustpin_platform::set_auto_start(enabled)
 }
 
 fn default_save_dir() -> PathBuf {
@@ -1106,8 +1073,8 @@ mod tests {
             default_window_snap: true,
             history_limit: 80,
             hotkey_capture: "Ctrl+Alt+A".into(),
-            hotkey_pin: "Ctrl+Alt+P".into(),
-            hotkey_toggle_pins: "Ctrl+Shift+H".into(),
+            hotkey_restore_pin: "Ctrl+Shift+Z".into(),
+            hotkey_show_all_pins: "Ctrl+Shift+H".into(),
             recent_colors: vec!["#2589FF".into(), "rgb(255, 71, 87)".into()],
             last_selection: Some(PhysicalRect::new(100, 200, 640, 480)),
             annotation: AnnotationPrefs {
@@ -1218,7 +1185,7 @@ mod tests {
         let cfg = AppConfig::from_toml_str(legacy_default);
         assert_eq!(cfg.annotation.palette, COLOR_PALETTE);
         assert_eq!(cfg.ui_theme, "solarized_light");
-        assert_eq!(cfg.ui_accent, "#268BD2");
+        assert_eq!(cfg.ui_accent, "#5C6B73");
 
         let legacy_custom = "anno_palette = \"#112233,#445566,#778899,#AABBCC,#DDEEFF,#101010\"\n";
         let cfg_custom = AppConfig::from_toml_str(legacy_custom);

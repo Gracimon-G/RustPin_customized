@@ -15,9 +15,10 @@ use std::hash::{Hash, Hasher};
 use rustpin_core::{CapturedFrame, PhysicalPoint, PhysicalRect, Rgba};
 
 use self::draw::{
-    dist_to_segment, draw_annotation, draw_styled_segment, draw_text_label, to_alpha, to_chinese,
-    to_roman,
+    dist_to_segment, draw_annotation, draw_styled_segment, draw_wrapped_text_box, to_alpha,
+    to_chinese, to_roman, TEXT_BOX_PAD_X, TEXT_BOX_PAD_Y,
 };
+use crate::text::measure_wrapped_text;
 pub const PALETTE_LEN: usize = 8;
 
 const DEFAULT_COLOR: Rgba = Rgba::new(0xD9, 0x4B, 0x38, 0xFF);
@@ -201,15 +202,44 @@ impl StepFormat {
     }
 }
 
+pub const TEXT_BOX_MIN_W: i32 = 40;
+pub const TEXT_BOX_MIN_H: i32 = 28;
+pub const TEXT_BOX_DEFAULT_W: i32 = 240;
+pub const TEXT_BOX_EDGE_MIN_W: i32 = 60;
+
 #[derive(Debug, Clone)]
-pub struct TextEdit {
-    pub pos: PhysicalPoint,
+pub struct ActiveTextBox {
+    pub rect: PhysicalRect,
+    pub bounds: PhysicalRect,
     pub text: String,
     pub color: Rgba,
     pub font_size: u32,
     pub bold: bool,
     pub italic: bool,
     pub outline: bool,
+    pub manual_height: u32,
+}
+
+impl ActiveTextBox {
+    pub fn wrap_width(&self) -> i32 {
+        (self.rect.width as i32 - TEXT_BOX_PAD_X * 2).max(16)
+    }
+
+    pub fn caret_global_rect(&self) -> PhysicalRect {
+        let m = measure_wrapped_text(
+            &self.text,
+            self.wrap_width(),
+            self.font_size as i32,
+            self.bold,
+            self.italic,
+        );
+        PhysicalRect::new(
+            self.rect.x + TEXT_BOX_PAD_X + m.caret_x,
+            self.rect.y + TEXT_BOX_PAD_Y + m.caret_y,
+            2,
+            m.caret_h.max(12) as u32,
+        )
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -254,7 +284,7 @@ pub enum Annotation {
         line_style: LineStyle,
     },
     Text {
-        pos: PhysicalPoint,
+        rect: PhysicalRect,
         text: String,
         color: Rgba,
         font_size: u32,
@@ -323,18 +353,11 @@ impl Annotation {
             Self::Polyline { points, .. } | Self::Pen { points, .. } => points
                 .windows(2)
                 .any(|w| dist_to_segment(pt, w[0], w[1]) <= radius.max(10.0)),
-            Self::Text {
-                pos,
-                text,
-                font_size,
-                ..
-            } => {
-                let w = ((text.chars().count().max(1) as f32) * (*font_size as f32 * 0.85)) as i32;
-                let h = (*font_size as f32 * 1.4) as i32;
-                pt.x >= pos.x - pad
-                    && pt.x <= pos.x + w + pad
-                    && pt.y >= pos.y - pad
-                    && pt.y <= pos.y + h + pad
+            Self::Text { rect, .. } => {
+                pt.x >= rect.x - pad
+                    && pt.x <= rect.right() + pad
+                    && pt.y >= rect.y - pad
+                    && pt.y <= rect.bottom() + pad
             }
             Self::Step { center, size, .. } => {
                 let r = *size as f32 * 0.5 + radius.max(6.0);
@@ -366,7 +389,7 @@ impl Annotation {
                 }) || points.iter().any(|&p| area.contains(p))
             }
             Self::Pen { points, .. } => points.iter().any(|&p| area.contains(p)),
-            Self::Text { pos, .. } => area.contains(*pos),
+            Self::Text { rect, .. } => rect.intersect(&area).is_some(),
             Self::Step { center, size, .. } => {
                 let r = (*size / 2) as i32;
                 PhysicalRect::new(center.x - r, center.y - r, *size, *size)
@@ -398,7 +421,7 @@ pub struct AnnotationCanvas {
     pub active_tool: Option<ToolKind>,
     pub draft: Option<Annotation>,
     pub polyline_draft: Option<PolylineDraft>,
-    pub editing_text: Option<TextEdit>,
+    pub editing_text: Option<ActiveTextBox>,
     pub editing_watermark: bool,
     pub eraser_rect: Option<PhysicalRect>,
     pub palette: [Rgba; PALETTE_LEN],
@@ -934,13 +957,15 @@ impl AnnotationCanvas {
             edit.outline = self.text_outline;
             edit.font_size = self.text_size;
             edit.color = self.color;
+            self.reflow_active_text_box();
         } else if let Some(Annotation::Text {
+            rect,
+            text,
             bold,
             italic,
             outline,
             font_size,
             color,
-            ..
         }) = self.last_drawn_index.and_then(|i| self.items.get_mut(i))
         {
             *bold = self.text_bold;
@@ -948,6 +973,10 @@ impl AnnotationCanvas {
             *outline = self.text_outline;
             *font_size = self.text_size;
             *color = self.color;
+            let wrap_w = (rect.width as i32 - TEXT_BOX_PAD_X * 2).max(16);
+            let m = measure_wrapped_text(text, wrap_w, *font_size as i32, *bold, *italic);
+            let needed_h = (m.content_h + TEXT_BOX_PAD_Y * 2).max(TEXT_BOX_MIN_H) as u32;
+            rect.height = rect.height.max(needed_h);
         }
     }
 
@@ -1257,22 +1286,161 @@ impl AnnotationCanvas {
             }
             return true;
         }
-        let Some(edit) = self.editing_text.as_mut() else {
+        if let Some(edit) = self.editing_text.as_mut() {
+            if ch == '\x08' {
+                edit.text.pop();
+                self.reflow_active_text_box();
+                return true;
+            }
+            if ch == '\r' || ch == '\n' {
+                // 换行由 handle_key_down 中的 Enter / Ctrl+Enter 精确区分，此处吞掉 TranslateMessage 产生的控制符
+                return true;
+            }
+            if !ch.is_control() {
+                edit.text.push(ch);
+                self.reflow_active_text_box();
+                return true;
+            }
             return false;
-        };
-        if ch == '\x08' {
-            edit.text.pop();
-            return true;
         }
-        if ch == '\r' || ch == '\n' {
+        false
+    }
+
+    pub fn insert_text_newline(&mut self) -> bool {
+        if self.editing_watermark {
             self.commit_text();
             return true;
         }
-        if !ch.is_control() {
-            edit.text.push(ch);
-            return true;
+        let Some(edit) = self.editing_text.as_mut() else {
+            return false;
+        };
+        edit.text.push('\n');
+        self.reflow_active_text_box();
+        true
+    }
+
+    pub fn reflow_active_text_box(&mut self) {
+        let Some(edit) = self.editing_text.as_mut() else {
+            return;
+        };
+        let wrap_w = (edit.rect.width as i32 - TEXT_BOX_PAD_X * 2).max(16);
+        let m = measure_wrapped_text(
+            &edit.text,
+            wrap_w,
+            edit.font_size as i32,
+            edit.bold,
+            edit.italic,
+        );
+        let max_canvas_h = (edit.bounds.height as i32).max(1);
+        let min_h = TEXT_BOX_MIN_H.min(max_canvas_h);
+        let needed_h = (m.content_h + TEXT_BOX_PAD_Y * 2)
+            .max(edit.manual_height as i32)
+            .max(min_h)
+            .min(max_canvas_h);
+        if edit.rect.y + needed_h > edit.bounds.bottom() {
+            edit.rect.y = (edit.bounds.bottom() - needed_h).max(edit.bounds.y);
         }
-        false
+        let avail_h = (edit.bounds.bottom() - edit.rect.y).max(1);
+        edit.rect.height = needed_h.min(avail_h) as u32;
+    }
+
+    pub fn begin_text_box(&mut self, pt: PhysicalPoint, bounds: PhysicalRect) {
+        self.commit_text();
+        let bounds = if bounds.width >= 16 && bounds.height >= 16 {
+            bounds
+        } else {
+            PhysicalRect::new(pt.x, pt.y, 800, 600)
+        };
+        let bw = bounds.width as i32;
+        let bh = bounds.height as i32;
+        let min_edge_w = TEXT_BOX_EDGE_MIN_W.min(bw).max(TEXT_BOX_MIN_W.min(bw));
+        let max_x = (bounds.right() - min_edge_w).max(bounds.x);
+        let x = pt.x.clamp(bounds.x, max_x);
+        let max_avail_w = (bounds.right() - x).max(1);
+        let w = TEXT_BOX_DEFAULT_W
+            .min(max_avail_w)
+            .max(min_edge_w.min(max_avail_w));
+
+        let wrap_w = (w - TEXT_BOX_PAD_X * 2).max(16);
+        let m = measure_wrapped_text(
+            "",
+            wrap_w,
+            self.text_size as i32,
+            self.text_bold,
+            self.text_italic,
+        );
+        let min_h = TEXT_BOX_MIN_H.min(bh);
+        let h = (m.content_h + TEXT_BOX_PAD_Y * 2).max(min_h).min(bh);
+        let max_y = (bounds.bottom() - h).max(bounds.y);
+        let y = pt.y.clamp(bounds.y, max_y);
+
+        self.editing_text = Some(ActiveTextBox {
+            rect: PhysicalRect::new(x, y, w as u32, h as u32),
+            bounds,
+            text: String::new(),
+            color: self.color,
+            font_size: self.text_size,
+            bold: self.text_bold,
+            italic: self.text_italic,
+            outline: self.text_outline,
+            manual_height: h as u32,
+        });
+    }
+
+    pub fn move_active_text_box(&mut self, origin: PhysicalRect, dx: i32, dy: i32) {
+        let Some(edit) = self.editing_text.as_mut() else {
+            return;
+        };
+        edit.rect = origin.translated(dx, dy).clamp_within(&edit.bounds);
+    }
+
+    pub fn resize_active_text_box(
+        &mut self,
+        origin: PhysicalRect,
+        resize_w: bool,
+        resize_h: bool,
+        dx: i32,
+        dy: i32,
+    ) {
+        let Some(edit) = self.editing_text.as_mut() else {
+            return;
+        };
+        let max_w =
+            (edit.bounds.right() - origin.x).max(TEXT_BOX_MIN_W.min(edit.bounds.width as i32));
+        let max_h =
+            (edit.bounds.bottom() - origin.y).max(TEXT_BOX_MIN_H.min(edit.bounds.height as i32));
+        let min_w = TEXT_BOX_MIN_W.min(max_w);
+        let min_h = TEXT_BOX_MIN_H.min(max_h);
+
+        let new_w = if resize_w {
+            (origin.width as i32 + dx).clamp(min_w, max_w)
+        } else {
+            origin.width as i32
+        };
+        let new_h = if resize_h {
+            (origin.height as i32 + dy).clamp(min_h, max_h)
+        } else {
+            origin.height as i32
+        };
+        edit.rect.x = origin.x;
+        edit.rect.y = origin.y;
+        edit.rect.width = new_w.max(1) as u32;
+        if resize_h {
+            edit.manual_height = new_h.max(1) as u32;
+        }
+        self.reflow_active_text_box();
+    }
+
+    pub fn sync_active_text_bounds(&mut self, bounds: PhysicalRect) {
+        let Some(edit) = self.editing_text.as_mut() else {
+            return;
+        };
+        if bounds.width < 16 || bounds.height < 16 {
+            return;
+        }
+        edit.bounds = bounds;
+        edit.rect = edit.rect.clamp_within(&bounds);
+        self.reflow_active_text_box();
     }
 
     pub fn commit_text(&mut self) {
@@ -1288,7 +1456,7 @@ impl AnnotationCanvas {
         };
         if !edit.text.trim().is_empty() {
             let idx = self.push_item_at_end(Annotation::Text {
-                pos: edit.pos,
+                rect: edit.rect,
                 text: edit.text,
                 color: edit.color,
                 font_size: edit.font_size,
@@ -1340,16 +1508,7 @@ impl AnnotationCanvas {
                 });
             }
             ToolKind::Text => {
-                self.commit_text();
-                self.editing_text = Some(TextEdit {
-                    pos: pt,
-                    text: String::new(),
-                    color: self.color,
-                    font_size: self.text_size,
-                    bold: self.text_bold,
-                    italic: self.text_italic,
-                    outline: self.text_outline,
-                });
+                self.begin_text_box(pt, PhysicalRect::new(pt.x - 4096, pt.y - 4096, 8192, 8192));
             }
             ToolKind::Watermark => {
                 self.ensure_watermark();
@@ -1527,7 +1686,17 @@ impl AnnotationCanvas {
         }
         self.editing_text.is_some().hash(&mut h);
         if let Some(e) = &self.editing_text {
-            (e.pos.x, e.pos.y, e.font_size, e.bold, e.italic, e.outline).hash(&mut h);
+            (
+                e.rect.x,
+                e.rect.y,
+                e.rect.width,
+                e.rect.height,
+                e.font_size,
+                e.bold,
+                e.italic,
+                e.outline,
+            )
+                .hash(&mut h);
             (e.color.r, e.color.g, e.color.b, e.color.a).hash(&mut h);
             e.text.hash(&mut h);
         }
@@ -1588,15 +1757,15 @@ impl AnnotationCanvas {
             }
         }
         if let Some(edit) = &self.editing_text {
-            let display = format!("{}|", edit.text);
-            draw_text_label(
-                edit.pos,
-                &display,
+            draw_wrapped_text_box(
+                edit.rect,
+                &edit.text,
                 edit.color,
                 edit.font_size,
                 edit.bold,
                 edit.italic,
                 edit.outline,
+                true,
                 bgra,
                 width,
                 height,
@@ -1744,7 +1913,7 @@ fn hash_annotation(item: &Annotation, h: &mut DefaultHasher) {
             (*line_style as u8).hash(h);
         }
         Annotation::Text {
-            pos,
+            rect,
             text,
             color,
             font_size,
@@ -1753,7 +1922,17 @@ fn hash_annotation(item: &Annotation, h: &mut DefaultHasher) {
             outline,
         } => {
             3u8.hash(h);
-            (pos.x, pos.y, font_size, bold, italic, outline).hash(h);
+            (
+                rect.x,
+                rect.y,
+                rect.width,
+                rect.height,
+                font_size,
+                bold,
+                italic,
+                outline,
+            )
+                .hash(h);
             (color.r, color.g, color.b, color.a).hash(h);
             text.hash(h);
         }
@@ -1885,5 +2064,52 @@ mod tests {
         assert!(canvas.undo());
         assert!(canvas.items.is_empty());
         assert_eq!(canvas.next_step, 1);
+    }
+
+    #[test]
+    fn text_annotation_hit_test_uses_wrapped_box_bounds() {
+        let item = Annotation::Text {
+            rect: PhysicalRect::new(200, 120, 160, 48),
+            text: "HelloWorld".into(),
+            color: WHITE,
+            font_size: 24,
+            bold: false,
+            italic: false,
+            outline: true,
+        };
+        assert!(item.hit_test(PhysicalPoint::new(210, 125), 4.0));
+        assert!(item.hit_test(PhysicalPoint::new(350, 160), 4.0));
+        assert!(!item.hit_test(PhysicalPoint::new(210, 80), 4.0));
+        assert!(item.intersects_rect(PhysicalRect::new(230, 130, 20, 16)));
+    }
+
+    #[test]
+    fn active_text_box_clamps_right_edge_and_resizes_within_bounds() {
+        let mut canvas = AnnotationCanvas::default();
+        let bounds = PhysicalRect::new(100, 50, 400, 300);
+
+        // 点击贴近右边缘时左推起点，确保初始宽度不少于 60px 且不出界
+        canvas.begin_text_box(PhysicalPoint::new(485, 80), bounds);
+        let box_rect = canvas.editing_text.as_ref().unwrap().rect;
+        assert_eq!(box_rect.x, bounds.right() - TEXT_BOX_EDGE_MIN_W);
+        assert_eq!(box_rect.width, TEXT_BOX_EDGE_MIN_W as u32);
+        assert!(box_rect.right() <= bounds.right());
+
+        // 从中间位置创建时默认宽 240px，支持向右/向下拉扯与移动且始终限制在 bounds 内
+        canvas.begin_text_box(PhysicalPoint::new(120, 90), bounds);
+        let origin = canvas.editing_text.as_ref().unwrap().rect;
+        assert_eq!(origin.x, 120);
+        assert_eq!(origin.y, 90);
+        assert_eq!(origin.width, TEXT_BOX_DEFAULT_W as u32);
+
+        canvas.resize_active_text_box(origin, true, true, -300, 400);
+        let resized = canvas.editing_text.as_ref().unwrap().rect;
+        assert_eq!(resized.width, TEXT_BOX_MIN_W as u32);
+        assert!(resized.bottom() <= bounds.bottom());
+
+        canvas.move_active_text_box(resized, 500, 500);
+        let moved = canvas.editing_text.as_ref().unwrap().rect;
+        assert_eq!(moved.right(), bounds.right());
+        assert_eq!(moved.bottom(), bounds.bottom());
     }
 }

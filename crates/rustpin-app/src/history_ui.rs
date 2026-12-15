@@ -7,18 +7,19 @@ use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, HDC, PAINTSTRUCT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, GetClientRect, GetSystemMetrics, RegisterClassW,
     SetForegroundWindow, ShowWindow, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, MINMAXINFO, SM_CXSCREEN,
-    SM_CYSCREEN, SW_SHOW, WM_DESTROY, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETCURSOR, WM_SIZE, WNDCLASSW,
-    WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    SM_CYSCREEN, SW_SHOW, WM_DESTROY, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETCURSOR, WM_SIZE,
+    WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 
 use crate::floating_ui::{
-    apply_cursor, apply_window_app_icon, blit_surface_with_texts, draw_modern_button,
-    draw_panel_card, mouse_point, track_mouse_leave, window_scale_factor, ButtonStyle,
-    ButtonVariant, CursorKind, WM_MOUSELEAVE,
+    apply_cursor, apply_window_app_icon, apply_window_theme, blit_surface_with_texts,
+    draw_modern_button, draw_panel_card, mouse_point, track_mouse_leave, window_scale_factor,
+    ButtonStyle, ButtonVariant, CursorKind, WM_MOUSELEAVE,
 };
 use crate::history::HistoryStore;
 use crate::pin;
@@ -192,6 +193,7 @@ pub fn open_history_window() -> Result<(), PlatformError> {
         )?
     };
     apply_window_app_icon(hwnd);
+    apply_window_theme(hwnd);
 
     let scale = window_scale_factor(hwnd);
     let mut rc = RECT::default();
@@ -346,7 +348,7 @@ fn render_history(st: &mut HistoryWinState, hdc: HDC) {
                     (card_w - stage_pad * 2).max(40) as u32,
                     (thumb_stage_h - stage_pad).max(40) as u32,
                 );
-                surface.fill_rounded_rect(stage_rc, 7.0 * s, th.toolbar_hover);
+                surface.fill_rounded_rect(stage_rc, 7.0 * s, th.control_bg);
 
                 if let Some(Some(thumb)) = st.thumbs.get(i) {
                     let tx = stage_rc.x + (stage_rc.width as i32 - thumb.w as i32) / 2;
@@ -364,7 +366,7 @@ fn render_history(st: &mut HistoryWinState, hdc: HDC) {
                 surface.stroke_rounded_rect(
                     card_rc,
                     10.0 * s,
-                    if is_sel { 2.0 * s } else { 1.0 },
+                    if is_sel { 1.4 } else { 1.0 },
                     border_c,
                 );
 
@@ -400,7 +402,7 @@ fn render_history(st: &mut HistoryWinState, hdc: HDC) {
                             .max(60),
                         height: card_meta_h,
                         text: format!("{} × {}", entry.width, entry.height),
-                        style: TextStyle::UiSemibold,
+                        style: TextStyle::UiBody,
                         align: TextAlign::LeftEllipsis,
                         color: th.toolbar_icon,
                     });
@@ -442,7 +444,7 @@ fn render_history(st: &mut HistoryWinState, hdc: HDC) {
         let mut surface = Surface::new(w as usize, h as usize, &mut st.bgra);
 
         // 顶栏
-        surface.fill_rect(0, 0, w, header_h, th.surface);
+        surface.fill_rect(0, 0, w, header_h, th.header_bg);
         surface.fill_rect(0, header_h - 1, w, 1, th.border);
         texts.push(TextRun {
             x: pad,
@@ -464,7 +466,7 @@ fn render_history(st: &mut HistoryWinState, hdc: HDC) {
             cnt_w as u32,
             cnt_h as u32,
         );
-        surface.fill_rounded_rect(cnt_rc, cnt_h as f32 * 0.5, th.toolbar_hover);
+        surface.fill_rounded_rect(cnt_rc, cnt_h as f32 * 0.5, th.control_bg);
         texts.push(TextRun {
             x: cnt_rc.x,
             y: cnt_rc.y,
@@ -473,7 +475,7 @@ fn render_history(st: &mut HistoryWinState, hdc: HDC) {
             text: count_text,
             style: TextStyle::UiCaption,
             align: TextAlign::Center,
-            color: th.text_hint,
+            color: th.text_muted,
         });
 
         if let Some(toast) = st.toast {
@@ -546,7 +548,7 @@ fn render_history(st: &mut HistoryWinState, hdc: HDC) {
 
         // 底栏
         let fy = h - footer_h;
-        surface.fill_rect(0, fy, w, footer_h, th.surface);
+        surface.fill_rect(0, fy, w, footer_h, th.header_bg);
         surface.fill_rect(0, fy, w, 1, th.border);
 
         let has_sel = st.selected.is_some_and(|i| i < st.store.entries().len());
@@ -879,6 +881,14 @@ unsafe extern "system" fn history_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_KEYDOWN => {
+            let vk = wparam.0 as u16;
+            let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) < 0 };
+            if ctrl && vk == b'V' as u16 {
+                let _ = pin::pin_from_clipboard();
+            }
+            LRESULT(0)
+        }
         WM_DESTROY => {
             HISTORY_WIN.with(|slot| {
                 slot.borrow_mut().take();
@@ -890,10 +900,11 @@ unsafe extern "system" fn history_wnd_proc(
     }
 }
 
-/// 若当前存在已打开的截图历史窗口，主题切换后立即刷新重绘。
+/// 若当前存在已打开的截图历史窗口，主题切换后立即刷新标题栏与重绘。
 pub fn refresh_theme_if_open() {
     HISTORY_WIN.with(|slot| {
         if let Some(st) = slot.borrow().as_ref() {
+            apply_window_theme(st.hwnd);
             unsafe {
                 let _ = InvalidateRect(st.hwnd, None, false);
             }

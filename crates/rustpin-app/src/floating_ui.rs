@@ -9,7 +9,8 @@ use windows::Win32::Foundation::{
     COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
-    DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+    DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
 };
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, CreatePen, CreateRoundRectRgn,
@@ -44,10 +45,10 @@ thread_local! {
     static EDIT_SURFACE_BRUSH: RefCell<(u32, isize)> = const { RefCell::new((0xFFFF_FFFF, 0)) };
 }
 
-/// 为 Win32 `EDIT` / 只读控件设置与当前 UI 主题表面色一致的背景画刷和前景色。
+/// 为 Win32 `EDIT` / 只读控件设置与当前 UI 主题控件底色一致的背景画刷和前景色。
 pub(crate) fn apply_edit_surface_colors(hdc: HDC) -> isize {
     let th = theme::current();
-    let bg = th.surface_colorref();
+    let bg = th.control_bg_colorref();
     let fg = th.text_colorref();
     unsafe {
         SetBkColor(hdc, COLORREF(bg));
@@ -67,6 +68,34 @@ pub(crate) fn apply_edit_surface_colors(hdc: HDC) -> isize {
         }
         st.1
     })
+}
+
+/// 将 Win32 原生窗口标题栏底色、标题文字及 1px 边框与当前极简主题（Solarized 暖纸 / 办公净白）同步。
+pub(crate) fn apply_window_theme(hwnd: HWND) {
+    let th = theme::current();
+    let caption = th.header_colorref();
+    let text = th.text_colorref();
+    let border = th.border_colorref();
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CAPTION_COLOR,
+            (&caption as *const _) as *const _,
+            size_of::<u32>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_TEXT_COLOR,
+            (&text as *const _) as *const _,
+            size_of::<u32>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            (&border as *const _) as *const _,
+            size_of::<u32>() as u32,
+        );
+    }
 }
 
 pub(crate) const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -226,9 +255,7 @@ pub(crate) fn draw_tooltip_card(
     let key_h = t.tooltip_key_h;
     let tip_radius = t.tooltip_radius;
 
-    if with_shadow {
-        surface.draw_soft_shadow(tip_rect, tip_radius, (2.5 * t.scale).round() as i32);
-    }
+    let _ = with_shadow;
     surface.fill_rounded_rect(tip_rect, tip_radius, th.toolbar_bg);
     surface.stroke_rounded_rect(tip_rect, tip_radius, t.border_width, th.border);
 
@@ -395,7 +422,7 @@ pub(crate) fn draw_panel_card(surface: &mut Surface<'_>, rect: PhysicalRect, pt:
     surface.stroke_rounded_rect(rect, pt.card_radius, 1.0, th.border);
 }
 
-/// 绘制现代化主题色圆角复选框（选中时填充强调色并绘制高对比抗锯齿对勾）。
+/// 绘制极简主题色圆角复选框（1px 细线边框，选中时填充强调色并绘制对比对勾）。
 pub(crate) fn draw_modern_checkbox(
     surface: &mut Surface<'_>,
     x: i32,
@@ -407,20 +434,28 @@ pub(crate) fn draw_modern_checkbox(
     let th = theme::current();
     let sz = pt.checkbox_sz;
     let r = PhysicalRect::new(x, cy - sz / 2, sz as u32, sz as u32);
-    let radius = 4.5 * pt.scale;
+    let radius = 4.0 * pt.scale;
     if checked {
         surface.fill_rounded_rect(r, radius, if hovered { th.accent_hover } else { th.accent });
         let cx = r.x as f32 + sz as f32 * 0.5;
         let cyf = r.y as f32 + sz as f32 * 0.5;
         draw_checkmark_icon(surface, cx, cyf, sz as f32 * 0.85, th.on_accent);
     } else {
-        surface.fill_rounded_rect(r, radius, th.surface);
+        surface.fill_rounded_rect(
+            r,
+            radius,
+            if hovered {
+                th.toolbar_hover
+            } else {
+                th.control_bg
+            },
+        );
         surface.stroke_rounded_rect(
             r,
             radius,
-            (1.2 * pt.scale).max(1.0),
+            1.0,
             if hovered {
-                th.accent
+                th.focus_border
             } else {
                 th.control_border
             },
@@ -428,7 +463,7 @@ pub(crate) fn draw_modern_checkbox(
     }
 }
 
-/// 绘制现代化圆角下拉选择框。
+/// 绘制极简圆角下拉选择框（统一控件底色与 1px 细线边框）。
 pub(crate) fn draw_modern_dropdown(
     surface: &mut Surface<'_>,
     rect: PhysicalRect,
@@ -439,13 +474,21 @@ pub(crate) fn draw_modern_dropdown(
     texts: &mut Vec<TextRun>,
 ) {
     let th = theme::current();
-    surface.fill_rounded_rect(rect, pt.ctrl_radius, th.surface);
+    surface.fill_rounded_rect(
+        rect,
+        pt.ctrl_radius,
+        if hovered && !open {
+            th.toolbar_hover
+        } else {
+            th.control_bg
+        },
+    );
     let border = if open || hovered {
-        th.accent
+        th.focus_border
     } else {
         th.control_border
     };
-    surface.stroke_rounded_rect(rect, pt.ctrl_radius, if open { 1.4 } else { 1.0 }, border);
+    surface.stroke_rounded_rect(rect, pt.ctrl_radius, 1.0, border);
     let pad = (12.0 * pt.scale).round() as i32;
     texts.push(TextRun {
         x: rect.x + pad,
@@ -461,7 +504,7 @@ pub(crate) fn draw_modern_dropdown(
         surface,
         rect.right() as f32 - 15.0 * pt.scale,
         rect.y as f32 + rect.height as f32 * 0.5,
-        pt.scale * 1.15,
+        pt.scale * 1.1,
         open,
     );
 }
@@ -480,7 +523,7 @@ pub(crate) struct ButtonStyle {
     pub disabled: bool,
 }
 
-/// 绘制现代化圆角按钮（主强调色 / 次级表面底 / 危险珊瑚红）。
+/// 绘制极简圆角按钮（无粗体晕染、克制低饱和配色与 1px 细线边框）。
 pub(crate) fn draw_modern_button(
     surface: &mut Surface<'_>,
     rect: PhysicalRect,
@@ -493,7 +536,7 @@ pub(crate) fn draw_modern_button(
     let (bg, border, fg) = match style.variant {
         ButtonVariant::Primary => {
             if style.disabled {
-                (th.toolbar_hover, None, th.toolbar_icon_disabled)
+                (th.control_bg, Some(th.border), th.toolbar_icon_disabled)
             } else if style.hovered {
                 (th.accent_hover, None, th.on_accent)
             } else {
@@ -502,16 +545,16 @@ pub(crate) fn draw_modern_button(
         }
         ButtonVariant::Secondary => {
             if style.disabled {
-                (th.toolbar_hover, Some(th.border), th.toolbar_icon_disabled)
+                (th.control_bg, Some(th.border), th.toolbar_icon_disabled)
             } else if style.hovered {
-                (th.toolbar_hover, Some(th.control_border), th.toolbar_icon)
+                (th.toolbar_hover, Some(th.focus_border), th.toolbar_icon)
             } else {
-                (th.surface, Some(th.control_border), th.toolbar_icon)
+                (th.control_bg, Some(th.control_border), th.toolbar_icon)
             }
         }
         ButtonVariant::Danger => {
             if style.disabled {
-                (th.toolbar_hover, None, th.toolbar_icon_disabled)
+                (th.control_bg, Some(th.border), th.toolbar_icon_disabled)
             } else if style.hovered {
                 (th.danger_btn_hover, None, PURE_WHITE)
             } else {
@@ -530,13 +573,13 @@ pub(crate) fn draw_modern_button(
         width: rect.width as i32,
         height: rect.height as i32,
         text: label.into(),
-        style: TextStyle::UiBodySemibold,
+        style: TextStyle::UiBody,
         align: TextAlign::Center,
         color: fg,
     });
 }
 
-/// 绘制现代化圆角单行输入框（支持聚焦主题框与输入光标提示）。
+/// 绘制极简圆角单行输入框（控件底色 + 1px 中性细线聚焦边框）。
 pub(crate) fn draw_modern_input(
     surface: &mut Surface<'_>,
     rect: PhysicalRect,
@@ -547,20 +590,13 @@ pub(crate) fn draw_modern_input(
     texts: &mut Vec<TextRun>,
 ) {
     let th = theme::current();
-    surface.fill_rounded_rect(rect, pt.ctrl_radius, th.surface);
-    let border = if focused {
-        th.accent
-    } else if hovered {
-        th.text_hint
+    surface.fill_rounded_rect(rect, pt.ctrl_radius, th.control_bg);
+    let border = if focused || hovered {
+        th.focus_border
     } else {
         th.control_border
     };
-    surface.stroke_rounded_rect(
-        rect,
-        pt.ctrl_radius,
-        if focused { 1.5 } else { 1.0 },
-        border,
-    );
+    surface.stroke_rounded_rect(rect, pt.ctrl_radius, 1.0, border);
     let pad = (12.0 * pt.scale).round() as i32;
     if !focused {
         texts.push(TextRun {

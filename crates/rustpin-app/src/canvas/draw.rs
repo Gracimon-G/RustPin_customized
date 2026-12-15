@@ -10,9 +10,12 @@ use std::cell::RefCell;
 
 use rustpin_core::{PhysicalPoint, PhysicalRect, Rgba};
 
-use crate::text::rasterize_text_mask;
+use crate::text::{measure_wrapped_text, rasterize_text_mask, rasterize_wrapped_text_mask};
 
 use super::{Annotation, ArrowStyle, LineStyle, MosaicEffect, ShapeKind, StrokeMode, WHITE};
+
+pub(super) const TEXT_BOX_PAD_X: i32 = 8;
+pub(super) const TEXT_BOX_PAD_Y: i32 = 6;
 pub(super) fn draw_annotation(
     item: &Annotation,
     bgra: &mut [u8],
@@ -120,7 +123,7 @@ pub(super) fn draw_annotation(
             }
         }
         Annotation::Text {
-            pos,
+            rect,
             text,
             color,
             font_size,
@@ -128,9 +131,9 @@ pub(super) fn draw_annotation(
             italic,
             outline,
         } => {
-            draw_text_label(
-                *pos, text, *color, *font_size, *bold, *italic, *outline, bgra, width, height,
-                origin, clip,
+            draw_wrapped_text_box(
+                *rect, text, *color, *font_size, *bold, *italic, *outline, false, bgra, width,
+                height, origin, clip,
             );
         }
         Annotation::Step {
@@ -963,55 +966,101 @@ fn draw_blur_rect(
 
 /// 借助 DirectWrite 离屏灰度抗锯齿渲染中文/英文/罗马数字文本，并生成平滑自适应圆形描边。
 #[allow(clippy::too_many_arguments)]
-pub(super) fn draw_text_label(
-    pos: PhysicalPoint,
+pub(super) fn draw_wrapped_text_box(
+    rect: PhysicalRect,
     text: &str,
     color: Rgba,
     font_size: u32,
     bold: bool,
     italic: bool,
     outline: bool,
+    draw_caret: bool,
     bgra: &mut [u8],
     width: usize,
     height: usize,
     origin: PhysicalPoint,
     clip: Option<PhysicalRect>,
 ) {
-    if text.is_empty() {
-        return;
-    }
-    let Some((mask, mw, mh)) = rasterize_text_mask(text, font_size as i32, bold, italic, false)
-    else {
-        return;
+    let text_clip = match clip {
+        Some(c) => match c.intersect(&rect) {
+            Some(inter) => Some(inter),
+            None => return,
+        },
+        None => Some(rect),
     };
-    let lx = pos.x - origin.x;
-    let ly = pos.y - origin.y;
+    let wrap_width = (rect.width as i32 - TEXT_BOX_PAD_X * 2).max(16);
 
-    if outline {
-        let halo = if color == WHITE {
-            Rgba::new(0x18, 0x1A, 0x20, 0xCC)
-        } else {
-            Rgba::new(0xFF, 0xFF, 0xFF, 0xDC)
-        };
-        let radius = ((font_size as f32 * 0.065).round() as i32).clamp(1, 4);
-        let (halo_mask, hw, hh) = dilate_circular_mask(&mask, mw, mh, radius);
-        blit_mask(
-            &halo_mask,
-            hw,
-            hh,
-            lx - radius,
-            ly - radius,
-            halo,
-            bgra,
-            width,
-            height,
-            clip,
-            origin,
-        );
+    if !text.is_empty() {
+        if let Some(mask) =
+            rasterize_wrapped_text_mask(text, wrap_width, font_size as i32, bold, italic)
+        {
+            let lx = rect.x + TEXT_BOX_PAD_X - origin.x - mask.anchor_x;
+            let ly = rect.y + TEXT_BOX_PAD_Y - origin.y - mask.anchor_y;
+
+            if outline {
+                let halo = if color == WHITE {
+                    Rgba::new(0x18, 0x1A, 0x20, 0xCC)
+                } else {
+                    Rgba::new(0xFF, 0xFF, 0xFF, 0xDC)
+                };
+                let radius = ((font_size as f32 * 0.065).round() as i32).clamp(1, 4);
+                let (halo_mask, hw, hh) =
+                    dilate_circular_mask(&mask.alpha, mask.width, mask.height, radius);
+                blit_mask(
+                    &halo_mask,
+                    hw,
+                    hh,
+                    lx - radius,
+                    ly - radius,
+                    halo,
+                    bgra,
+                    width,
+                    height,
+                    text_clip,
+                    origin,
+                );
+            }
+            blit_mask(
+                &mask.alpha,
+                mask.width,
+                mask.height,
+                lx,
+                ly,
+                color,
+                bgra,
+                width,
+                height,
+                text_clip,
+                origin,
+            );
+        }
     }
-    blit_mask(
-        &mask, mw, mh, lx, ly, color, bgra, width, height, clip, origin,
-    );
+
+    if draw_caret {
+        let m = measure_wrapped_text(text, wrap_width, font_size as i32, bold, italic);
+        let cx = rect.x + TEXT_BOX_PAD_X + m.caret_x;
+        let cy0 = rect.y + TEXT_BOX_PAD_Y + m.caret_y;
+        let cy1 = (cy0 + m.caret_h.max(12)).min(rect.bottom() - 2);
+        let caret_w = 2;
+        for gy in cy0..cy1 {
+            for gx in cx..(cx + caret_w) {
+                let gp = PhysicalPoint::new(gx, gy);
+                if text_clip.is_some_and(|c| !c.contains(gp)) {
+                    continue;
+                }
+                let lx = gx - origin.x;
+                let ly = gy - origin.y;
+                if lx < 0 || ly < 0 || lx >= width as i32 || ly >= height as i32 {
+                    continue;
+                }
+                let off = (ly as usize * width + lx as usize) * 4;
+                bgra[off] = color.b;
+                bgra[off + 1] = color.g;
+                bgra[off + 2] = color.r;
+                bgra[off + 3] = 255;
+            }
+        }
+    }
 }
 
 /// 生成单次均匀的圆形膨胀描边遮罩，避免 4 方向叠加导致的重影与大字号断边。

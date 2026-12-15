@@ -48,13 +48,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::canvas::{COLOR_PALETTE, PALETTE_LEN};
 use crate::config::{apply_auto_start, AnnotationPrefs, AppConfig};
 use crate::floating_ui::{
-    apply_cursor, apply_edit_surface_colors, apply_window_app_icon, blit_surface_with_overlay,
-    draw_modern_button, mouse_point, track_mouse_leave, window_scale_factor, ButtonStyle,
-    ButtonVariant, CursorKind, WM_MOUSELEAVE,
+    apply_cursor, apply_edit_surface_colors, apply_window_app_icon, apply_window_theme,
+    blit_surface_with_overlay, draw_modern_button, mouse_point, track_mouse_leave,
+    window_scale_factor, ButtonStyle, ButtonVariant, CursorKind, WM_MOUSELEAVE,
 };
 use crate::icons::{draw_settings_icon, SettingsIconKind};
 use crate::render::Surface;
-use crate::text::{FontSet, TextAlign, TextRun, TextStyle};
+use crate::text::{preferred_ui_font_wide, FontSet, TextAlign, TextRun, TextStyle};
 use crate::theme::{self, PanelTheme, ACCENT_PRESETS, THEME_OPTIONS};
 use crate::updater::{
     check_latest_release, download_and_install, DownloadProgress, UpdateCheckResult, UpdateSource,
@@ -243,15 +243,15 @@ pub(super) enum InputId {
 #[derive(Debug, Clone, Default)]
 pub struct ActiveHotkeys {
     pub capture: String,
-    pub pin: Option<String>,
-    pub toggle_pins: Option<String>,
+    pub restore_pin: Option<String>,
+    pub show_all_pins: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum HotkeyTarget {
     Capture,
-    Pin,
-    TogglePins,
+    RestorePin,
+    ShowAllPins,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -283,6 +283,7 @@ pub(super) enum ControlId {
     ExportConfigRedacted,
     ImportConfig,
     OpenConfigDir,
+    CreateShortcut,
     OpenSaveDir,
     AutoDetectLocalOcr,
     TestAiOcr,
@@ -489,6 +490,7 @@ pub fn open_settings_window(
         )?
     };
     apply_window_app_icon(hwnd);
+    apply_window_theme(hwnd);
 
     let scale = window_scale_factor(hwnd);
     let mut rc = RECT::default();
@@ -500,7 +502,7 @@ pub fn open_settings_window(
 
     let inline_edit_font = unsafe {
         CreateFontW(
-            -(14.5 * scale).round() as i32,
+            -(14.0 * scale).round() as i32,
             0,
             0,
             0,
@@ -513,7 +515,7 @@ pub fn open_settings_window(
             CLIP_DEFAULT_PRECIS.0 as u32,
             CLEARTYPE_QUALITY.0 as u32,
             (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
-            w!("Microsoft YaHei UI"),
+            preferred_ui_font_wide(),
         )
     };
     let inline_edit = unsafe {
@@ -627,14 +629,17 @@ fn persist_config(st: &mut SettingsState, notice: &str, sync_autostart: bool) {
         );
         return;
     }
+    let mut autostart_warning = None;
     if sync_autostart {
         if let Err(err) = apply_auto_start(st.config.auto_start) {
             error!("failed to sync auto-start registry: {err}");
+            autostart_warning = Some(format!("配置已保存，但更新开机自启失败：{err}"));
         }
     }
     let (active, warning) = (st.on_saved)(st.config.clone());
+    apply_window_theme(st.hwnd);
     st.active_hotkeys = active;
-    if let Some(warn_msg) = warning {
+    if let Some(warn_msg) = autostart_warning.or(warning) {
         set_notice(st, NoticeKind::Warning, warn_msg, true);
     } else {
         set_notice(st, NoticeKind::Success, notice, true);
@@ -681,8 +686,8 @@ fn render_settings(st: &mut SettingsState, hdc: HDC) {
     {
         let mut surface = Surface::new(w as usize, h as usize, &mut st.bgra);
 
-        // 1. 左右两栏底色与分隔线
-        surface.fill_rect(0, 0, side_w, h, th.surface);
+        // 1. 左侧配置导航栏（与顶部标题栏统一 header_bg）与主工作区背景（canvas_bg）+ 1px 细线分隔
+        surface.fill_rect(0, 0, side_w, h, th.header_bg);
         surface.fill_rect(side_w, 0, w - side_w, h, th.canvas_bg);
         surface.fill_rect(side_w, 0, 1, h, th.border);
 
@@ -697,9 +702,9 @@ fn render_settings(st: &mut SettingsState, hdc: HDC) {
             let active = st.tab == tab;
             let hovered = st.hovered == Some(ControlId::Tab(tab));
             if active {
-                surface.fill_rounded_rect(rect, 8.0 * s, th.accent);
+                surface.fill_rounded_rect(rect, 7.0 * s, th.accent);
             } else if hovered {
-                surface.fill_rounded_rect(rect, 8.0 * s, th.toolbar_hover);
+                surface.fill_rounded_rect(rect, 7.0 * s, th.toolbar_hover);
             }
             let fg = if active {
                 th.on_accent
@@ -720,11 +725,7 @@ fn render_settings(st: &mut SettingsState, hdc: HDC) {
                 width: (nav_w - (48.0 * s).round() as i32).max(40),
                 height: nav_h,
                 text: tab.label().into(),
-                style: if active {
-                    TextStyle::UiBodySemibold
-                } else {
-                    TextStyle::UiBody
-                },
+                style: TextStyle::UiBody,
                 align: TextAlign::Left,
                 color: fg,
             });
@@ -1250,10 +1251,10 @@ unsafe extern "system" fn settings_wnd_proc(
                         }
                         Some((ControlId::SelectUiAccent(idx), _)) => {
                             st.open_dropdown = None;
-                            if let Some(&(hex, name)) = ACCENT_PRESETS.get(idx) {
+                            if let Some(&hex) = ACCENT_PRESETS.get(idx) {
                                 st.config.ui_accent = hex.to_string();
                                 st.accent_hex_draft = hex.to_string();
-                                persist_config(st, &format!("主题强调色已切换 · {name}"), false);
+                                persist_config(st, "强调色已更新", false);
                             }
                         }
                         Some((ControlId::SelectPaletteSlot(idx), _)) => {
@@ -1376,8 +1377,8 @@ unsafe extern "system" fn settings_wnd_proc(
                             st.recording_hotkey = None;
                             let slot = match target {
                                 HotkeyTarget::Capture => &mut st.config.hotkey_capture,
-                                HotkeyTarget::Pin => &mut st.config.hotkey_pin,
-                                HotkeyTarget::TogglePins => &mut st.config.hotkey_toggle_pins,
+                                HotkeyTarget::RestorePin => &mut st.config.hotkey_restore_pin,
+                                HotkeyTarget::ShowAllPins => &mut st.config.hotkey_show_all_pins,
                             };
                             if !slot.is_empty() {
                                 slot.clear();
@@ -1441,6 +1442,26 @@ unsafe extern "system" fn settings_wnd_proc(
                             let dir = AppConfig::app_data_dir();
                             let _ = std::fs::create_dir_all(&dir);
                             let _ = Command::new("explorer").arg(dir).spawn();
+                        }
+                        Some((ControlId::CreateShortcut, _)) => {
+                            st.open_dropdown = None;
+                            match rustpin_platform::create_start_menu_shortcut() {
+                                Ok(path) => set_notice(
+                                    st,
+                                    NoticeKind::Success,
+                                    format!("已创建开始菜单快捷方式：{}", path.display()),
+                                    true,
+                                ),
+                                Err(err) => {
+                                    error!("failed to create Start Menu shortcut: {err}");
+                                    set_notice(
+                                        st,
+                                        NoticeKind::Warning,
+                                        format!("创建快捷方式失败：{err}"),
+                                        true,
+                                    );
+                                }
+                            }
                         }
                         Some((ControlId::OpenSaveDir, _)) => {
                             st.open_dropdown = None;
@@ -1582,15 +1603,20 @@ unsafe extern "system" fn settings_wnd_proc(
                         } else if let Some(formatted) = format_hotkey(ctrl, alt, shift, vk) {
                             match target {
                                 HotkeyTarget::Capture => st.config.hotkey_capture = formatted,
-                                HotkeyTarget::Pin => st.config.hotkey_pin = formatted,
-                                HotkeyTarget::TogglePins => {
-                                    st.config.hotkey_toggle_pins = formatted
+                                HotkeyTarget::RestorePin => {
+                                    st.config.hotkey_restore_pin = formatted
+                                }
+                                HotkeyTarget::ShowAllPins => {
+                                    st.config.hotkey_show_all_pins = formatted
                                 }
                             }
                             st.recording_hotkey = None;
                             persist_config(st, "全局快捷键已生效", false);
                         }
                         let _ = InvalidateRect(hwnd, None, false);
+                    } else if ctrl && vk == b'V' as u16 && st.focused_input.is_none() {
+                        handled = true;
+                        let _ = crate::pin::pin_from_clipboard();
                     } else if vk == VK_ESCAPE.0 {
                         handled = true;
                         st.open_dropdown = None;
@@ -1712,8 +1738,17 @@ fn apply_dropdown_choice(st: &mut SettingsState, dd_id: DropdownId, idx: usize) 
         DropdownId::UiTheme => {
             if let Some(&(k, label)) = THEME_OPTIONS.get(idx) {
                 if st.config.ui_theme != k {
+                    let prev_default =
+                        theme::ThemePreset::from_key(&st.config.ui_theme).default_accent_hex();
+                    let is_default_accent = st.config.ui_accent.eq_ignore_ascii_case(prev_default)
+                        || st.config.ui_accent.eq_ignore_ascii_case("#268BD2");
                     st.config.ui_theme = k.to_string();
-                    persist_config(st, &format!("界面风格已切换 · {label}"), false);
+                    if is_default_accent {
+                        let next_accent = theme::ThemePreset::from_key(k).default_accent_hex();
+                        st.config.ui_accent = next_accent.to_string();
+                        sync_hex_drafts(st);
+                    }
+                    persist_config(st, &format!("界面主题已切换 · {label}"), false);
                 }
             }
         }

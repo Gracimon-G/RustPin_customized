@@ -73,7 +73,7 @@ fn render_system_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32)
     let ix = ctx.inner_x();
     let th = theme::current();
 
-    // 第一分区：界面外观与主题（默认 Solarized Light 暖纸 + 8 主题强调色与自定义 HEX）
+    // 第一分区：界面外观与主题（极简双主题 + 纯色强调色圆点 + 自定义 HEX）
     let card_theme_h = pt.card_pad_y * 2 + pt.row_h * 2;
     draw_panel_card(
         ctx.surface,
@@ -87,7 +87,7 @@ fn render_system_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32)
         .find(|(k, _)| *k == cfg.ui_theme)
         .map(|(_, l)| *l)
         .unwrap_or(THEME_OPTIONS[0].1);
-    ctx.dropdown_row(rty, "界面外观风格", theme_label, DropdownId::UiTheme, true);
+    ctx.dropdown_row(rty, "界面主题", theme_label, DropdownId::UiTheme, true);
     rty += pt.row_h;
 
     let accent_lbl_w = (108.0 * s).round() as i32;
@@ -96,7 +96,7 @@ fn render_system_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32)
         y: rty,
         width: accent_lbl_w,
         height: pt.row_h,
-        text: "主题强调色".into(),
+        text: "强调色".into(),
         style: TextStyle::UiBody,
         align: TextAlign::Left,
         color: th.toolbar_icon,
@@ -126,10 +126,10 @@ fn render_system_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32)
     });
 
     let sw_sz = (22.0 * s).round() as i32;
-    let sw_gap = (7.0 * s).round() as i32;
+    let sw_gap = (12.0 * s).round() as i32;
     let sw_y = rty + (pt.row_h - sw_sz) / 2;
     let active_accent = theme::parse_accent_hex(&cfg.ui_accent).unwrap_or(th.accent);
-    for (i, &(hex, _)) in ACCENT_PRESETS.iter().enumerate() {
+    for (i, &hex) in ACCENT_PRESETS.iter().enumerate() {
         let sx = ix + accent_lbl_w + i as i32 * (sw_sz + sw_gap);
         if sx + sw_sz + (8.0 * s).round() as i32 > hex_rc.x {
             break;
@@ -139,32 +139,33 @@ fn render_system_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32)
         let id = ControlId::SelectUiAccent(i);
         let is_sel = col == active_accent;
         let is_hov = ctx.hovered == Some(id);
-        ctx.surface.fill_rounded_rect(sw_rc, 6.0 * s, col);
+        let cx = sw_rc.x as f32 + sw_sz as f32 * 0.5;
+        let cyf = sw_rc.y as f32 + sw_sz as f32 * 0.5;
+        let r = sw_sz as f32 * 0.44;
+        ctx.surface.fill_circle(cx, cyf, r, col);
         if is_sel || is_hov {
-            let pad_ring = (2.5 * s).round() as i32;
-            let ring = PhysicalRect::new(
-                sw_rc.x - pad_ring,
-                sw_rc.y - pad_ring,
-                sw_rc.width + (pad_ring * 2) as u32,
-                sw_rc.height + (pad_ring * 2) as u32,
-            );
-            ctx.surface.stroke_rounded_rect(
-                ring,
-                8.0 * s,
-                if is_sel { 1.8 * s } else { 1.2 * s },
-                if is_sel { col } else { th.control_border },
+            ctx.surface.stroke_circle(
+                cx,
+                cyf,
+                r + 3.0 * s,
+                1.2 * s,
+                if is_sel {
+                    th.focus_border
+                } else {
+                    th.control_border
+                },
             );
         }
         ctx.hits.push(HitItem { id, rect: sw_rc });
     }
 
-    cy += card_theme_h + (22.0 * s).round() as i32;
+    cy += card_theme_h + (26.0 * s).round() as i32;
 
     // 第二分区：系统常规
     ctx.draw_section_title(cy, "系统常规");
     cy += (40.0 * s).round() as i32;
 
-    let card1_h = pt.card_pad_y * 2 + pt.row_h * 3;
+    let card1_h = pt.card_pad_y * 2 + pt.row_h * 4;
     draw_panel_card(
         ctx.surface,
         PhysicalRect::new(ctx.content_x, cy, ctx.content_w as u32, card1_h as u32),
@@ -229,6 +230,45 @@ fn render_system_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i32)
             .max(80),
         height: pt.row_h,
         text: AppConfig::config_path().to_string_lossy().into_owned(),
+        style: TextStyle::UiCaption,
+        align: TextAlign::LeftEllipsis,
+        color: th.text_hint,
+    });
+    ry += pt.row_h;
+
+    let shortcut_btn_w = (188.0 * s).round() as i32;
+    let shortcut_btn_rect = PhysicalRect::new(
+        ix,
+        ry + (pt.row_h - pt.btn_h) / 2,
+        shortcut_btn_w as u32,
+        pt.btn_h as u32,
+    );
+    draw_modern_button(
+        ctx.surface,
+        shortcut_btn_rect,
+        "创建开始菜单快捷方式",
+        ButtonStyle {
+            variant: ButtonVariant::Secondary,
+            hovered: ctx.hovered == Some(ControlId::CreateShortcut),
+            disabled: false,
+        },
+        pt,
+        ctx.texts,
+    );
+    ctx.hits.push(HitItem {
+        id: ControlId::CreateShortcut,
+        rect: shortcut_btn_rect,
+    });
+    ctx.texts.push(TextRun {
+        x: shortcut_btn_rect.right() + (14.0 * s).round() as i32,
+        y: ry,
+        width: (ctx.content_x + ctx.content_w
+            - pt.card_pad_x
+            - shortcut_btn_rect.right()
+            - (16.0 * s).round() as i32)
+            .max(80),
+        height: pt.row_h,
+        text: "支持在开始菜单搜索并固定到任务栏".into(),
         style: TextStyle::UiCaption,
         align: TextAlign::LeftEllipsis,
         color: th.text_hint,
@@ -1480,7 +1520,7 @@ fn render_shortcuts_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i
         width: ctx.content_w,
         height: (28.0 * s).round() as i32,
         text: "全局快捷键（点击按键框录制，支持 F1~F12 或 Ctrl / Alt / Shift 组合）".into(),
-        style: TextStyle::UiBodySemibold,
+        style: TextStyle::UiBody,
         align: TextAlign::Left,
         color: th.toolbar_icon,
     });
@@ -1498,39 +1538,42 @@ fn render_shortcuts_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i
             !cfg.hotkey_capture.is_empty(),
         ),
         (
-            HotkeyTarget::Pin,
-            "剪贴板一键贴图",
-            if cfg.hotkey_pin.is_empty() {
-                format!(
-                    "默认 ({})",
-                    view.active_hotkeys.pin.as_deref().unwrap_or("未绑定")
-                )
-            } else {
-                view.active_hotkeys
-                    .pin
-                    .clone()
-                    .unwrap_or_else(|| cfg.hotkey_pin.clone())
-            },
-            !cfg.hotkey_pin.is_empty(),
-        ),
-        (
-            HotkeyTarget::TogglePins,
-            "隐藏 / 显示全部贴图",
-            if cfg.hotkey_toggle_pins.is_empty() {
+            HotkeyTarget::RestorePin,
+            "追溯上一次贴图",
+            if cfg.hotkey_restore_pin.is_empty() {
                 format!(
                     "默认 ({})",
                     view.active_hotkeys
-                        .toggle_pins
+                        .restore_pin
                         .as_deref()
                         .unwrap_or("未绑定")
                 )
             } else {
                 view.active_hotkeys
-                    .toggle_pins
+                    .restore_pin
                     .clone()
-                    .unwrap_or_else(|| cfg.hotkey_toggle_pins.clone())
+                    .unwrap_or_else(|| cfg.hotkey_restore_pin.clone())
             },
-            !cfg.hotkey_toggle_pins.is_empty(),
+            !cfg.hotkey_restore_pin.is_empty(),
+        ),
+        (
+            HotkeyTarget::ShowAllPins,
+            "显示所有历史 / 隐藏贴图",
+            if cfg.hotkey_show_all_pins.is_empty() {
+                format!(
+                    "默认 ({})",
+                    view.active_hotkeys
+                        .show_all_pins
+                        .as_deref()
+                        .unwrap_or("未绑定")
+                )
+            } else {
+                view.active_hotkeys
+                    .show_all_pins
+                    .clone()
+                    .unwrap_or_else(|| cfg.hotkey_show_all_pins.clone())
+            },
+            !cfg.hotkey_show_all_pins.is_empty(),
         ),
     ];
 
@@ -1627,13 +1670,13 @@ fn render_shortcuts_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i
         width: ctx.content_w,
         height: (28.0 * s).round() as i32,
         text: "截图蒙层、矢量标注与贴图内置快捷键".into(),
-        style: TextStyle::UiBodySemibold,
+        style: TextStyle::UiBody,
         align: TextAlign::Left,
         color: th.toolbar_icon,
     });
     cy += (34.0 * s).round() as i32;
 
-    let items: [(&str, &str); 14] = [
+    let items: [(&str, &str); 15] = [
         (
             "W / A / S / D",
             "逐像素（1px）微调鼠标光标位置，精准对齐与取色",
@@ -1664,9 +1707,10 @@ fn render_shortcuts_tab(ctx: &mut PageCtx<'_, '_>, view: &TabView<'_>, mut cy: i
             "切换 HEX / RGB 色值格式 / 复制色值（记录最近 10 个）",
         ),
         ("L / G", "对选区或悬停区域启动长截图 / 区域 MP4·GIF 录屏"),
+        ("T / E / F2", "文字识别 / 贴图二次标注 / 将选区贴图到桌面"),
         (
-            "T / E / F2",
-            "OCR 识别翻译 / 贴图二次标注 / 将选区贴图到桌面",
+            "焦点态 Ctrl+V",
+            "软件窗口激活时读取剪贴板图片或文本直接生成桌面贴图",
         ),
         (
             "Ctrl+S / Enter",

@@ -119,7 +119,7 @@ impl PageCtx<'_, '_> {
             height: self.pt.row_h,
             text: label.into(),
             style: if bold {
-                TextStyle::UiBodySemibold
+                TextStyle::UiSemibold
             } else {
                 TextStyle::UiBody
             },
@@ -369,23 +369,22 @@ pub(super) fn draw_overlay_layer(
     let s = snap.scale;
     let th = theme::current();
 
-    // 1. 吸顶标题栏（含页面标题、分色自动淡出胶囊、滚动底部分隔线）
+    // 1. 吸顶标题栏 / 配置栏（与 Win32 原生标题栏共享 header_bg，消除视觉割裂）
     overlay_surface.fill_rect(
         snap.side_w + 1,
         0,
         (snap.width - snap.side_w - 1).max(0),
         snap.header_h,
-        th.canvas_bg,
+        th.header_bg,
     );
-    if snap.scroll_y > 0 {
-        overlay_surface.fill_rect(
-            snap.side_w + 1,
-            snap.header_h - 1,
-            (snap.width - snap.side_w - 1).max(0),
-            1,
-            th.border,
-        );
-    }
+    overlay_surface.fill_rect(
+        snap.side_w + 1,
+        snap.header_h - 1,
+        (snap.width - snap.side_w - 1).max(0),
+        1,
+        th.border,
+    );
+    let _ = snap.scroll_y;
     let title_h = (34.0 * s).round() as i32;
     let title_y = (snap.header_h - title_h) / 2;
     overlay_texts.push(TextRun {
@@ -576,7 +575,6 @@ pub(super) fn draw_overlay_layer(
         (anchor.y - 4 - pop_h).max(snap.header_h + 4)
     };
     let pop_rect = PhysicalRect::new(anchor.x, pop_y, anchor.width, pop_h as u32);
-    overlay_surface.draw_soft_shadow(pop_rect, 8.0 * s, (3.0 * s).round() as i32);
     overlay_surface.fill_rounded_rect(pop_rect, 8.0 * s, th.surface);
     overlay_surface.stroke_rounded_rect(pop_rect, 8.0 * s, 1.0, th.border);
 
@@ -601,11 +599,7 @@ pub(super) fn draw_overlay_layer(
             width: (opt_rect.width as i32 - (20.0 * s).round() as i32).max(20),
             height: row_h,
             text: (*label).into(),
-            style: if is_sel {
-                TextStyle::UiBodySemibold
-            } else {
-                TextStyle::UiBody
-            },
+            style: TextStyle::UiBody,
             align: TextAlign::LeftEllipsis,
             color: if is_sel {
                 th.on_accent

@@ -8,9 +8,10 @@
 //!   以及与设置中心联动的「外观风格 / 双击行为 / 默认置顶」偏好配置。
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::mem::size_of;
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
 use std::sync::Once;
 
 use rustpin_core::{CapturedFrame, PhysicalPoint, PhysicalRect, Rgba};
@@ -28,19 +29,20 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, VK_CONTROL, VK_ESCAPE, VK_SHIFT,
+    GetKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_ESCAPE, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     GetCursorPos, GetWindowLongPtrW, GetWindowLongW, GetWindowRect, IsWindow, IsWindowVisible,
-    LoadCursorW, PostMessageW, RegisterClassW, SendMessageW, SetForegroundWindow,
+    LoadCursorW, PostMessageW, RegisterClassW, SendMessageW, SetCursor, SetForegroundWindow,
     SetWindowLongPtrW, SetWindowLongW, SetWindowPos, ShowWindow, TrackPopupMenu,
     UpdateLayeredWindow, CS_DBLCLKS, GWLP_USERDATA, GWL_EXSTYLE, HTCAPTION, HTCLIENT,
-    HTTRANSPARENT, HWND_NOTOPMOST, HWND_TOPMOST, IDC_SIZEALL, MF_CHECKED, MF_SEPARATOR, MF_STRING,
-    MF_UNCHECKED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOW, SW_SHOWNA,
-    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, ULW_ALPHA, WM_ERASEBKGND,
-    WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY,
-    WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_RBUTTONUP, WM_USER, WNDCLASSW, WS_EX_LAYERED,
+    HTTRANSPARENT, HWND_NOTOPMOST, HWND_TOPMOST, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS,
+    IDC_SIZENWSE, IDC_SIZEWE, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOW, SW_SHOWNA, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+    TPM_NONOTIFY, TPM_RETURNCMD, ULW_ALPHA, WM_CAPTURECHANGED, WM_ERASEBKGND, WM_KEYDOWN,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY,
+    WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_USER, WNDCLASSW, WS_EX_LAYERED,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
@@ -50,8 +52,11 @@ use crate::text::{draw_multiline_text, measure_multiline_text};
 pub const WM_PIN_ANNOTATE: u32 = WM_USER + 205;
 
 const PIN_CLASS: PCWSTR = w!("RustPin.PinWindow");
-const MAX_HISTORY: usize = 16;
+const MAX_PIN_HISTORY: usize = 10;
 const THUMBNAIL_MAX_PX: i32 = 84;
+const EDGE_HIT_PX: i32 = 8;
+const MIN_PIN_IMAGE_PX: i32 = 24;
+const MAX_PIN_IMAGE_PX: i32 = 4096;
 
 const CMD_PIN_COPY: u32 = 2001;
 const CMD_PIN_SAVE: u32 = 2002;
@@ -219,9 +224,18 @@ pub fn replace_pin_frame(hwnd: HWND, new_frame: CapturedFrame) -> bool {
             y: new_frame.bounds.y - m.img_offset_y(),
         };
         state.frame = new_frame;
-        state.scale = 1.0;
+        state.scale_x = 1.0;
+        state.scale_y = 1.0;
+        state.resize_drag = None;
         state.collapsed = false;
         state.hovered = false;
+        record_pin_history(
+            state.pin_id,
+            &state.frame,
+            PhysicalPoint::new(state.frame.bounds.x, state.frame.bounds.y),
+            state.scale_x,
+            state.scale_y,
+        );
         present_layered_pin(hwnd, state, Some(next_pos));
         let _ = ShowWindow(hwnd, SW_SHOWNA);
         true
@@ -248,27 +262,114 @@ pub fn show_pin_if_alive(hwnd: HWND) {
     }
 }
 
-/// 已关闭贴图的 PNG 压缩归档（较未压缩 BGRA 节省 10×–30× 常驻内存）。
-struct ArchivedPin {
+/// 内存历史贴图栈条目（PNG 压缩存档 + 原坐标 + 缩放比例，兼顾画质与低常驻内存）。
+#[derive(Clone)]
+struct PinHistoryItem {
+    pin_id: u64,
     origin: PhysicalPoint,
+    width: u32,
+    height: u32,
+    scale_x: f32,
+    scale_y: f32,
     png_bytes: Vec<u8>,
+}
+
+fn push_pin_history(hist: &mut VecDeque<PinHistoryItem>, item: PinHistoryItem) {
+    if let Some(pos) = hist.iter().position(|it| it.pin_id == item.pin_id) {
+        hist.remove(pos);
+    }
+    while hist.len() >= MAX_PIN_HISTORY {
+        hist.pop_front();
+    }
+    hist.push_back(item);
+}
+
+fn record_pin_history(
+    pin_id: u64,
+    frame: &CapturedFrame,
+    origin: PhysicalPoint,
+    scale_x: f32,
+    scale_y: f32,
+) {
+    if let Ok(png_bytes) = frame.encode_png() {
+        let item = PinHistoryItem {
+            pin_id,
+            origin,
+            width: frame.width(),
+            height: frame.height(),
+            scale_x,
+            scale_y,
+            png_bytes,
+        };
+        PIN_HISTORY.with(|h| push_pin_history(&mut h.borrow_mut(), item));
+    }
 }
 
 thread_local! {
     static ACTIVE_PINS: RefCell<Vec<HWND>> = const { RefCell::new(Vec::new()) };
-    static CLOSED_HISTORY: RefCell<Vec<ArchivedPin>> = const { RefCell::new(Vec::new()) };
+    static PIN_HISTORY: RefCell<VecDeque<PinHistoryItem>> = const { RefCell::new(VecDeque::new()) };
     static CLICK_THROUGH_HWNDS: RefCell<Vec<HWND>> = const { RefCell::new(Vec::new()) };
     static PIN_PREFS: RefCell<PinPrefs> = RefCell::new(PinPrefs::default());
 }
+
+static NEXT_PIN_ID: AtomicU64 = AtomicU64::new(1);
 
 /// 返回当前处于打开状态的贴图窗口数量（供空闲内存回收判断）。
 pub fn active_pin_count() -> usize {
     ACTIVE_PINS.with(|v| v.borrow().len())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PinResizeEdge {
+    Left,
+    Right,
+    Top,
+    Bottom,
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+impl PinResizeEdge {
+    const fn touches_left(self) -> bool {
+        matches!(self, Self::Left | Self::TopLeft | Self::BottomLeft)
+    }
+
+    const fn touches_right(self) -> bool {
+        matches!(self, Self::Right | Self::TopRight | Self::BottomRight)
+    }
+
+    const fn touches_top(self) -> bool {
+        matches!(self, Self::Top | Self::TopLeft | Self::TopRight)
+    }
+
+    const fn touches_bottom(self) -> bool {
+        matches!(self, Self::Bottom | Self::BottomLeft | Self::BottomRight)
+    }
+
+    const fn cursor_id(self) -> PCWSTR {
+        match self {
+            Self::Left | Self::Right => IDC_SIZEWE,
+            Self::Top | Self::Bottom => IDC_SIZENS,
+            Self::TopLeft | Self::BottomRight => IDC_SIZENWSE,
+            Self::TopRight | Self::BottomLeft => IDC_SIZENESW,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PinResizeDrag {
+    edge: PinResizeEdge,
+    grab_cursor: POINT,
+    orig_img_rect: PhysicalRect,
+}
+
 struct PinState {
+    pin_id: u64,
     frame: CapturedFrame,
-    scale: f32,
+    scale_x: f32,
+    scale_y: f32,
     opacity: u8,
     pre_click_through_opacity: Option<u8>,
     collapsed: bool,
@@ -276,6 +377,7 @@ struct PinState {
     elevated_card: bool,
     hovered: bool,
     tracking_mouse: bool,
+    resize_drag: Option<PinResizeDrag>,
 }
 
 impl PinState {
@@ -285,6 +387,7 @@ impl PinState {
         }
         self.opacity = self.opacity.min(178);
         self.hovered = false;
+        self.resize_drag = None;
     }
 
     fn leave_click_through(&mut self) {
@@ -303,8 +406,8 @@ impl PinState {
             )
         } else {
             (
-                ((self.frame.width() as f32 * self.scale).round() as i32).max(24),
-                ((self.frame.height() as f32 * self.scale).round() as i32).max(24),
+                ((self.frame.width() as f32 * self.scale_x).round() as i32).max(24),
+                ((self.frame.height() as f32 * self.scale_y).round() as i32).max(24),
             )
         }
     }
@@ -316,6 +419,15 @@ impl PinState {
 
 /// 创建独立悬浮贴图窗口（默认采用柔和阴影与浅珠光卡片底座，清晰区分原画面）。
 pub fn spawn_pin_window(frame: CapturedFrame) -> Result<(), windows::core::Error> {
+    spawn_pin_window_scaled(frame, 1.0, 1.0, true)
+}
+
+fn spawn_pin_window_scaled(
+    frame: CapturedFrame,
+    scale_x: f32,
+    scale_y: f32,
+    record_history: bool,
+) -> Result<(), windows::core::Error> {
     register_pin_class();
 
     let prefs = PIN_PREFS.with(|slot| *slot.borrow());
@@ -324,12 +436,18 @@ pub fn spawn_pin_window(frame: CapturedFrame) -> Result<(), windows::core::Error
     let b = frame.bounds;
     let init_x = b.x - metrics.img_offset_x();
     let init_y = b.y - metrics.img_offset_y();
-    let init_w = metrics.total_w(b.width as i32);
-    let init_h = metrics.total_h(b.height as i32);
 
+    let pin_id = NEXT_PIN_ID.fetch_add(1, Ordering::Relaxed);
+    let sx = scale_x.clamp(0.1, 16.0);
+    let sy = scale_y.clamp(0.1, 16.0);
+    if record_history {
+        record_pin_history(pin_id, &frame, PhysicalPoint::new(b.x, b.y), sx, sy);
+    }
     let state = Box::new(PinState {
+        pin_id,
         frame,
-        scale: 1.0,
+        scale_x: sx,
+        scale_y: sy,
         opacity: 255,
         pre_click_through_opacity: None,
         collapsed: false,
@@ -337,7 +455,11 @@ pub fn spawn_pin_window(frame: CapturedFrame) -> Result<(), windows::core::Error
         elevated_card: prefs.elevated_card,
         hovered: false,
         tracking_mouse: false,
+        resize_drag: None,
     });
+    let (img_w, img_h) = state.display_image_size();
+    let init_w = metrics.total_w(img_w);
+    let init_h = metrics.total_h(img_h);
     let state_ptr = Box::into_raw(state);
 
     let ex_style = if prefs.default_topmost {
@@ -484,16 +606,197 @@ pub fn pin_from_clipboard() -> Result<bool, windows::core::Error> {
     Ok(true)
 }
 
-/// 恢复最近一次关闭的贴图窗口。
+fn active_pin_entries() -> Vec<(HWND, u64, bool, PhysicalPoint)> {
+    ACTIVE_PINS.with(|v| {
+        v.borrow()
+            .iter()
+            .filter_map(|&hwnd| unsafe {
+                if !IsWindow(hwnd).as_bool() {
+                    return None;
+                }
+                let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const PinState;
+                if ptr.is_null() {
+                    return None;
+                }
+                let state = &*ptr;
+                let visible = IsWindowVisible(hwnd).as_bool();
+                let m = state.metrics();
+                let mut rc = RECT::default();
+                let origin = if GetWindowRect(hwnd, &mut rc).is_ok() {
+                    PhysicalPoint::new(rc.left + m.img_offset_x(), rc.top + m.img_offset_y())
+                } else {
+                    PhysicalPoint::new(state.frame.bounds.x, state.frame.bounds.y)
+                };
+                Some((hwnd, state.pin_id, visible, origin))
+            })
+            .collect()
+    })
+}
+
+fn clamp_origin_to_work_area(origin: PhysicalPoint, w: i32, h: i32) -> PhysicalPoint {
+    let work = monitor_work_area_for_point(POINT {
+        x: origin.x + w / 2,
+        y: origin.y + h / 2,
+    });
+    let max_x = (work.right - w).max(work.left);
+    let max_y = (work.bottom - h).max(work.top);
+    PhysicalPoint::new(
+        origin.x.clamp(work.left, max_x),
+        origin.y.clamp(work.top, max_y),
+    )
+}
+
+/// 追溯并重新置顶显示最近一次关闭或生成的贴图（优先恢复已关闭或已隐藏的贴图，保留原位置与缩放比例）。
 pub fn restore_last_pin() -> Result<bool, windows::core::Error> {
-    let last = CLOSED_HISTORY.with(|h| h.borrow_mut().pop());
-    match last.and_then(|a| CapturedFrame::decode_png(a.origin, &a.png_bytes)) {
-        Some(frame) => {
-            spawn_pin_window(frame)?;
-            Ok(true)
+    let active = active_pin_entries();
+    let candidate = PIN_HISTORY.with(|h| {
+        let mut hist = h.borrow_mut();
+        if let Some(pos) = hist.iter().rposition(|it| {
+            match active.iter().find(|&&(_, id, _, _)| id == it.pin_id) {
+                None => true,
+                Some(&(_, _, visible, _)) => !visible,
+            }
+        }) {
+            return hist.remove(pos);
         }
-        None => Ok(false),
+        hist.pop_back()
+    });
+
+    let Some(item) = candidate else {
+        // 若内存历史栈为空但存在被隐藏的窗口，仍将其全部唤醒至最前。
+        if let Some(&(hwnd, _, _, _)) = active.iter().rev().find(|&&(_, _, visible, _)| !visible) {
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_SHOWNA);
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+            return Ok(true);
+        }
+        return Ok(false);
+    };
+
+    if let Some(&(hwnd, _, _, _)) = active.iter().find(|&&(_, id, _, _)| id == item.pin_id) {
+        unsafe {
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut PinState;
+            if !ptr.is_null() {
+                (*ptr).topmost = true;
+            }
+            let _ = ShowWindow(hwnd, SW_SHOWNA);
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+        return Ok(true);
     }
+
+    let Some(mut frame) = CapturedFrame::decode_png(item.origin, &item.png_bytes) else {
+        return Ok(false);
+    };
+    let scaled_w = ((item.width as f32 * item.scale_x).round() as i32).max(MIN_PIN_IMAGE_PX);
+    let scaled_h = ((item.height as f32 * item.scale_y).round() as i32).max(MIN_PIN_IMAGE_PX);
+    let work = monitor_work_area_for_point(POINT {
+        x: item.origin.x + scaled_w / 2,
+        y: item.origin.y + scaled_h / 2,
+    });
+    if frame.bounds.x + scaled_w <= work.left
+        || frame.bounds.x >= work.right
+        || frame.bounds.y + scaled_h <= work.top
+        || frame.bounds.y >= work.bottom
+    {
+        let clamped = clamp_origin_to_work_area(item.origin, scaled_w, scaled_h);
+        frame.bounds.x = clamped.x;
+        frame.bounds.y = clamped.y;
+    }
+    spawn_pin_window_scaled(frame, item.scale_x, item.scale_y, false)?;
+    Ok(true)
+}
+
+/// 批量唤醒所有已隐藏的贴图并恢复当前会话中的全部历史贴图（坐标重叠时自动错开），返回恢复与唤醒的贴图总数。
+pub fn show_all_pins() -> usize {
+    let active = active_pin_entries();
+    let mut restored_or_shown = 0usize;
+    let mut active_ids = Vec::with_capacity(active.len());
+    let mut occupied = Vec::with_capacity(active.len() + MAX_PIN_HISTORY);
+
+    for (hwnd, pin_id, visible, origin) in active {
+        active_ids.push(pin_id);
+        occupied.push(origin);
+        unsafe {
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut PinState;
+            if !ptr.is_null() {
+                (*ptr).topmost = true;
+            }
+            if !visible {
+                let _ = ShowWindow(hwnd, SW_SHOWNA);
+                restored_or_shown += 1;
+            }
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    }
+
+    let pending: Vec<PinHistoryItem> = PIN_HISTORY.with(|h| {
+        let mut hist = h.borrow_mut();
+        let mut out = Vec::new();
+        let mut kept = VecDeque::new();
+        for item in hist.drain(..) {
+            if active_ids.contains(&item.pin_id) {
+                kept.push_back(item);
+            } else {
+                out.push(item);
+            }
+        }
+        *hist = kept;
+        out
+    });
+
+    for item in pending {
+        let Some(mut frame) = CapturedFrame::decode_png(item.origin, &item.png_bytes) else {
+            continue;
+        };
+        let scaled_w = ((item.width as f32 * item.scale_x).round() as i32).max(MIN_PIN_IMAGE_PX);
+        let scaled_h = ((item.height as f32 * item.scale_y).round() as i32).max(MIN_PIN_IMAGE_PX);
+        let mut pos = item.origin;
+        for _ in 0..16 {
+            let overlaps = occupied
+                .iter()
+                .any(|p| (p.x - pos.x).abs() < 12 && (p.y - pos.y).abs() < 12);
+            if !overlaps {
+                break;
+            }
+            pos.x += 24;
+            pos.y += 24;
+        }
+        pos = clamp_origin_to_work_area(pos, scaled_w, scaled_h);
+        occupied.push(pos);
+        frame.bounds.x = pos.x;
+        frame.bounds.y = pos.y;
+        if spawn_pin_window_scaled(frame, item.scale_x, item.scale_y, true).is_ok() {
+            restored_or_shown += 1;
+        }
+    }
+
+    restored_or_shown
 }
 
 /// 解除所有处于鼠标穿透状态的贴图窗口，恢复各自穿透前的透明度设置。
@@ -565,6 +868,127 @@ fn register_pin_class() {
     });
 }
 
+fn hit_pin_edge(lx: i32, ly: i32, state: &PinState) -> Option<PinResizeEdge> {
+    if state.collapsed {
+        return None;
+    }
+    let m = state.metrics();
+    let (img_w, img_h) = state.display_image_size();
+    let x0 = m.shadow_x;
+    let y0 = m.shadow_top;
+    let x1 = x0 + img_w + m.mat_pad * 2;
+    let y1 = y0 + img_h + m.mat_pad * 2;
+    if lx < x0 || lx >= x1 || ly < y0 || ly >= y1 {
+        return None;
+    }
+    let card_w = x1 - x0;
+    let card_h = y1 - y0;
+    let edge_x = EDGE_HIT_PX.min((card_w / 3).max(2));
+    let edge_y = EDGE_HIT_PX.min((card_h / 3).max(2));
+
+    let on_left = lx - x0 < edge_x;
+    let on_right = x1 - 1 - lx < edge_x;
+    let on_top = ly - y0 < edge_y;
+    let on_bottom = y1 - 1 - ly < edge_y;
+
+    match (on_left, on_right, on_top, on_bottom) {
+        (true, _, true, _) => Some(PinResizeEdge::TopLeft),
+        (_, true, true, _) => Some(PinResizeEdge::TopRight),
+        (true, _, _, true) => Some(PinResizeEdge::BottomLeft),
+        (_, true, _, true) => Some(PinResizeEdge::BottomRight),
+        (true, _, _, _) => Some(PinResizeEdge::Left),
+        (_, true, _, _) => Some(PinResizeEdge::Right),
+        (_, _, true, _) => Some(PinResizeEdge::Top),
+        (_, _, _, true) => Some(PinResizeEdge::Bottom),
+        _ => None,
+    }
+}
+
+fn compute_drag_resized_rect(
+    drag: PinResizeDrag,
+    cur_cursor: POINT,
+    frame_w: i32,
+    frame_h: i32,
+    free_stretch: bool,
+) -> (PhysicalRect, f32, f32) {
+    let fw = frame_w.max(1) as f32;
+    let fh = frame_h.max(1) as f32;
+    let orig_w = drag.orig_img_rect.width as i32;
+    let orig_h = drag.orig_img_rect.height as i32;
+    let orig_left = drag.orig_img_rect.x;
+    let orig_top = drag.orig_img_rect.y;
+    let orig_right = drag.orig_img_rect.right();
+    let orig_bottom = drag.orig_img_rect.bottom();
+
+    let dx = cur_cursor.x - drag.grab_cursor.x;
+    let dy = cur_cursor.y - drag.grab_cursor.y;
+
+    let raw_w = if drag.edge.touches_left() {
+        orig_w - dx
+    } else if drag.edge.touches_right() {
+        orig_w + dx
+    } else {
+        orig_w
+    };
+    let raw_h = if drag.edge.touches_top() {
+        orig_h - dy
+    } else if drag.edge.touches_bottom() {
+        orig_h + dy
+    } else {
+        orig_h
+    };
+
+    let (new_w, new_h, scale_x, scale_y) = if free_stretch {
+        let nw = raw_w.clamp(MIN_PIN_IMAGE_PX, MAX_PIN_IMAGE_PX);
+        let nh = raw_h.clamp(MIN_PIN_IMAGE_PX, MAX_PIN_IMAGE_PX);
+        (nw, nh, nw as f32 / fw, nh as f32 / fh)
+    } else {
+        let min_s = (MIN_PIN_IMAGE_PX as f32 / fw).max(MIN_PIN_IMAGE_PX as f32 / fh);
+        let max_s = (MAX_PIN_IMAGE_PX as f32 / fw)
+            .min(MAX_PIN_IMAGE_PX as f32 / fh)
+            .max(min_s);
+        let orig_sx = orig_w as f32 / fw;
+        let orig_sy = orig_h as f32 / fh;
+        let sx = raw_w.max(1) as f32 / fw;
+        let sy = raw_h.max(1) as f32 / fh;
+        let chosen = match drag.edge {
+            PinResizeEdge::Left | PinResizeEdge::Right => sx,
+            PinResizeEdge::Top | PinResizeEdge::Bottom => sy,
+            _ => {
+                if (sx - orig_sx).abs() >= (sy - orig_sy).abs() {
+                    sx
+                } else {
+                    sy
+                }
+            }
+        };
+        let uniform = chosen.clamp(min_s, max_s);
+        let nw = (fw * uniform)
+            .round()
+            .clamp(MIN_PIN_IMAGE_PX as f32, MAX_PIN_IMAGE_PX as f32) as i32;
+        let nh = (fh * uniform)
+            .round()
+            .clamp(MIN_PIN_IMAGE_PX as f32, MAX_PIN_IMAGE_PX as f32) as i32;
+        (nw, nh, uniform, uniform)
+    };
+
+    let new_x = if drag.edge.touches_left() {
+        orig_right - new_w
+    } else {
+        orig_left
+    };
+    let new_y = if drag.edge.touches_top() {
+        orig_bottom - new_h
+    } else {
+        orig_top
+    };
+    (
+        PhysicalRect::new(new_x, new_y, new_w as u32, new_h as u32),
+        scale_x,
+        scale_y,
+    )
+}
+
 unsafe extern "system" fn pin_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -580,7 +1004,7 @@ unsafe extern "system" fn pin_wnd_proc(
     match msg {
         WM_ERASEBKGND => LRESULT(1),
         WM_NCHITTEST => {
-            // 外围柔和投影区透明穿透，仅在贴图卡片本体内响应悬停与拖拽。
+            // 外围柔和投影区透明穿透，仅在贴图卡片本体内响应悬停、边缘拉伸与拖拽。
             let gx = (lparam.0 & 0xFFFF) as i16 as i32;
             let gy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             let mut rc = RECT::default();
@@ -598,10 +1022,54 @@ unsafe extern "system" fn pin_wnd_proc(
             }
             LRESULT(HTCLIENT as isize)
         }
+        WM_SETCURSOR => {
+            if (lparam.0 & 0xFFFF) as u32 == HTCLIENT {
+                let mut pt = POINT::default();
+                let mut rc = RECT::default();
+                let edge = if let Some(drag) = state.resize_drag {
+                    Some(drag.edge)
+                } else if GetCursorPos(&mut pt).is_ok() && GetWindowRect(hwnd, &mut rc).is_ok() {
+                    hit_pin_edge(pt.x - rc.left, pt.y - rc.top, state)
+                } else {
+                    None
+                };
+                let cursor_id = edge.map(|e| e.cursor_id()).unwrap_or(IDC_SIZEALL);
+                if let Ok(cursor) = LoadCursorW(None, cursor_id) {
+                    SetCursor(cursor);
+                }
+                return LRESULT(1);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         WM_MOUSEMOVE => {
             if !state.tracking_mouse {
                 track_mouse_leave(hwnd);
                 state.tracking_mouse = true;
+            }
+            if let Some(drag) = state.resize_drag {
+                let mut pt = POINT::default();
+                if GetCursorPos(&mut pt).is_ok() {
+                    let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
+                    let (new_img_rc, sx, sy) = compute_drag_resized_rect(
+                        drag,
+                        pt,
+                        state.frame.width() as i32,
+                        state.frame.height() as i32,
+                        !shift,
+                    );
+                    state.scale_x = sx;
+                    state.scale_y = sy;
+                    let m = state.metrics();
+                    present_layered_pin(
+                        hwnd,
+                        state,
+                        Some(POINT {
+                            x: new_img_rc.x - m.img_offset_x(),
+                            y: new_img_rc.y - m.img_offset_y(),
+                        }),
+                    );
+                }
+                return LRESULT(0);
             }
             if !state.hovered {
                 state.hovered = true;
@@ -611,13 +1079,36 @@ unsafe extern "system" fn pin_wnd_proc(
         }
         WM_MOUSELEAVE => {
             state.tracking_mouse = false;
-            if state.hovered {
+            if state.hovered && state.resize_drag.is_none() {
                 state.hovered = false;
                 present_layered_pin(hwnd, state, None);
             }
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
+            let mut pt = POINT::default();
+            let mut rc = RECT::default();
+            if GetCursorPos(&mut pt).is_ok() && GetWindowRect(hwnd, &mut rc).is_ok() {
+                if let Some(edge) = hit_pin_edge(pt.x - rc.left, pt.y - rc.top, state) {
+                    let m = state.metrics();
+                    let (img_w, img_h) = state.display_image_size();
+                    state.resize_drag = Some(PinResizeDrag {
+                        edge,
+                        grab_cursor: pt,
+                        orig_img_rect: PhysicalRect::new(
+                            rc.left + m.img_offset_x(),
+                            rc.top + m.img_offset_y(),
+                            img_w as u32,
+                            img_h as u32,
+                        ),
+                    });
+                    if let Ok(cursor) = LoadCursorW(None, edge.cursor_id()) {
+                        SetCursor(cursor);
+                    }
+                    SetCapture(hwnd);
+                    return LRESULT(0);
+                }
+            }
             let _ = ReleaseCapture();
             SendMessageW(
                 hwnd,
@@ -625,6 +1116,16 @@ unsafe extern "system" fn pin_wnd_proc(
                 WPARAM(HTCAPTION as usize),
                 LPARAM(0),
             );
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            if state.resize_drag.take().is_some() {
+                let _ = ReleaseCapture();
+            }
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED => {
+            state.resize_drag = None;
             LRESULT(0)
         }
         WM_LBUTTONDBLCLK => {
@@ -651,9 +1152,15 @@ unsafe extern "system" fn pin_wnd_proc(
                 let step = if delta > 0 { 25i32 } else { -25i32 };
                 state.opacity = (state.opacity as i32 + step).clamp(51, 255) as u8;
                 present_layered_pin(hwnd, state, None);
-            } else if !state.collapsed {
-                let factor = if delta > 0 { 1.1 } else { 1.0 / 1.1 };
-                state.scale = (state.scale * factor).clamp(0.2, 5.0);
+            } else if !state.collapsed && state.resize_drag.is_none() {
+                let factor: f32 = if delta > 0 { 1.1 } else { 1.0 / 1.1 };
+                let eff_factor = if factor > 1.0 {
+                    factor.min(5.0 / state.scale_x.max(state.scale_y).max(0.01))
+                } else {
+                    factor.max(0.2 / state.scale_x.min(state.scale_y).max(0.01))
+                };
+                state.scale_x = (state.scale_x * eff_factor).clamp(0.2, 5.0);
+                state.scale_y = (state.scale_y * eff_factor).clamp(0.2, 5.0);
                 resize_centered(hwnd, state);
             }
             LRESULT(0)
@@ -667,13 +1174,18 @@ unsafe extern "system" fn pin_wnd_proc(
                     let _ = DestroyWindow(hwnd);
                 }
                 x if x == b'C' as u16 && ctrl => copy_pin(state),
+                x if x == b'V' as u16 && ctrl => {
+                    if let Err(err) = pin_from_clipboard() {
+                        error!("failed to pin clipboard via Ctrl+V: {err}");
+                    }
+                }
                 x if x == b'S' as u16 && ctrl => save_pin(hwnd, state),
                 x if x == b'T' as u16 && !ctrl => ocr_pin(state),
                 x if x == b'E' as u16 && !ctrl => request_annotate_pin(hwnd, state),
                 x if x == b'R' as u16 && shift => rotate_pin_ccw(hwnd, state),
                 x if x == b'R' as u16 => rotate_pin_cw(hwnd, state),
-                x if x == b'H' as u16 => flip_pin_horizontal(hwnd, state),
-                x if x == b'V' as u16 => flip_pin_vertical(hwnd, state),
+                x if x == b'H' as u16 && !ctrl => flip_pin_horizontal(hwnd, state),
+                x if x == b'V' as u16 && !ctrl => flip_pin_vertical(hwnd, state),
                 x if x == b'0' as u16 => reset_pin_view(hwnd, state),
                 _ => {}
             }
@@ -686,19 +1198,13 @@ unsafe extern "system" fn pin_wnd_proc(
                 state.frame.bounds.x = rc.left + m.img_offset_x();
                 state.frame.bounds.y = rc.top + m.img_offset_y();
             }
-            if let Ok(png_bytes) = state.frame.encode_png() {
-                let archived = ArchivedPin {
-                    origin: PhysicalPoint::new(state.frame.bounds.x, state.frame.bounds.y),
-                    png_bytes,
-                };
-                CLOSED_HISTORY.with(|h| {
-                    let mut hist = h.borrow_mut();
-                    if hist.len() >= MAX_HISTORY {
-                        hist.remove(0);
-                    }
-                    hist.push(archived);
-                });
-            }
+            record_pin_history(
+                state.pin_id,
+                &state.frame,
+                PhysicalPoint::new(state.frame.bounds.x, state.frame.bounds.y),
+                state.scale_x,
+                state.scale_y,
+            );
             ACTIVE_PINS.with(|v| v.borrow_mut().retain(|&h| h != hwnd));
             CLICK_THROUGH_HWNDS.with(|v| v.borrow_mut().retain(|&h| h != hwnd));
 
@@ -739,12 +1245,7 @@ unsafe fn show_pin_context_menu(hwnd: HWND, state: &mut PinState) {
         CMD_PIN_SAVE as usize,
         w!("保存为 PNG (Ctrl+S)"),
     );
-    let _ = AppendMenuW(
-        menu,
-        MF_STRING,
-        CMD_PIN_OCR as usize,
-        w!("识别文字 / 翻译 (T)"),
-    );
+    let _ = AppendMenuW(menu, MF_STRING, CMD_PIN_OCR as usize, w!("文字识别 (T)"));
     let _ = AppendMenuW(
         menu,
         MF_STRING,
@@ -782,13 +1283,13 @@ unsafe fn show_pin_context_menu(hwnd: HWND, state: &mut PinState) {
         w!("鼠标穿透 (托盘可恢复)"),
     );
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-    let has_history = CLOSED_HISTORY.with(|h| !h.borrow().is_empty());
+    let has_history = PIN_HISTORY.with(|h| !h.borrow().is_empty());
     if has_history {
         let _ = AppendMenuW(
             menu,
             MF_STRING,
             CMD_PIN_RESTORE_LAST as usize,
-            w!("恢复上次关闭的贴图"),
+            w!("恢复上一次贴图"),
         );
     }
     let _ = AppendMenuW(
@@ -862,7 +1363,7 @@ unsafe fn request_annotate_pin(hwnd: HWND, state: &PinState) {
     let mut frame = state.frame.clone();
     let mut rc = RECT::default();
     if GetWindowRect(hwnd, &mut rc).is_ok() {
-        if (state.scale - 1.0).abs() > 0.01 {
+        if (state.scale_x - 1.0).abs() > 0.01 || (state.scale_y - 1.0).abs() > 0.01 {
             frame.bounds.x = (rc.left + rc.right) / 2 - frame.width() as i32 / 2;
             frame.bounds.y = (rc.top + rc.bottom) / 2 - frame.height() as i32 / 2;
         } else {
@@ -884,7 +1385,8 @@ unsafe fn request_annotate_pin(hwnd: HWND, state: &PinState) {
 }
 
 unsafe fn reset_pin_view(hwnd: HWND, state: &mut PinState) {
-    state.scale = 1.0;
+    state.scale_x = 1.0;
+    state.scale_y = 1.0;
     state.opacity = 255;
     state.pre_click_through_opacity = None;
     state.collapsed = false;
@@ -1575,8 +2077,10 @@ mod tests {
     #[test]
     fn click_through_preserves_custom_opacity() {
         let mut st = PinState {
+            pin_id: 1,
             frame: sample_2x3_frame(),
-            scale: 1.0,
+            scale_x: 1.0,
+            scale_y: 1.0,
             opacity: 120,
             pre_click_through_opacity: None,
             collapsed: false,
@@ -1584,6 +2088,7 @@ mod tests {
             elevated_card: true,
             hovered: true,
             tracking_mouse: false,
+            resize_drag: None,
         };
         st.enter_click_through();
         assert_eq!(st.opacity, 120);
@@ -1599,5 +2104,111 @@ mod tests {
         assert_eq!(st.pre_click_through_opacity, Some(210));
         st.leave_click_through();
         assert_eq!(st.opacity, 210);
+    }
+
+    #[test]
+    fn edge_hit_test_and_drag_resize_math() {
+        let big = CapturedFrame::new(
+            PhysicalRect::new(100, 100, 200, 100),
+            vec![0; 200 * 100 * 4],
+        )
+        .unwrap();
+        let st = PinState {
+            pin_id: 2,
+            frame: big,
+            scale_x: 1.0,
+            scale_y: 1.0,
+            opacity: 255,
+            pre_click_through_opacity: None,
+            collapsed: false,
+            topmost: true,
+            elevated_card: true,
+            hovered: false,
+            tracking_mouse: false,
+            resize_drag: None,
+        };
+        let m = st.metrics();
+        assert_eq!(
+            hit_pin_edge(m.shadow_x, m.shadow_top, &st),
+            Some(PinResizeEdge::TopLeft)
+        );
+        assert_eq!(
+            hit_pin_edge(m.img_offset_x() + 100, m.shadow_top + 2, &st),
+            Some(PinResizeEdge::Top)
+        );
+        assert_eq!(
+            hit_pin_edge(m.img_offset_x() + 100, m.img_offset_y() + 50, &st),
+            None
+        );
+
+        let drag = PinResizeDrag {
+            edge: PinResizeEdge::TopLeft,
+            grab_cursor: POINT { x: 100, y: 100 },
+            orig_img_rect: PhysicalRect::new(100, 100, 200, 100),
+        };
+        // 向左上拖 40px（按住 Shift 等比放大）：右下角保持 (300, 200) 固定
+        let (rc_prop, sx, sy) =
+            compute_drag_resized_rect(drag, POINT { x: 60, y: 90 }, 200, 100, false);
+        assert!((sx - sy).abs() < 1e-5);
+        assert_eq!(rc_prop.right(), 300);
+        assert_eq!(rc_prop.bottom(), 200);
+        assert_eq!((rc_prop.width, rc_prop.height), (240, 120));
+
+        // 默认自由拉伸（解除长宽比锁定）
+        let (rc_free, sx_f, sy_f) =
+            compute_drag_resized_rect(drag, POINT { x: 50, y: 120 }, 200, 100, true);
+        assert_eq!(rc_free.right(), 300);
+        assert_eq!(rc_free.bottom(), 200);
+        assert_eq!((rc_free.width, rc_free.height), (250, 80));
+        assert!((sx_f - 1.25).abs() < 1e-4);
+        assert!((sy_f - 0.80).abs() < 1e-4);
+
+        // 最小 24x24 尺寸限制
+        let (rc_min, _, _) =
+            compute_drag_resized_rect(drag, POINT { x: 500, y: 500 }, 200, 100, true);
+        assert_eq!((rc_min.width, rc_min.height), (24, 24));
+    }
+
+    #[test]
+    fn pin_history_stack_enforces_limit_and_updates_by_pin_id() {
+        let mut hist = VecDeque::new();
+        for id in 1..=12u64 {
+            push_pin_history(
+                &mut hist,
+                PinHistoryItem {
+                    pin_id: id,
+                    origin: PhysicalPoint::new(id as i32 * 10, 20),
+                    width: 64,
+                    height: 48,
+                    scale_x: 1.0,
+                    scale_y: 1.0,
+                    png_bytes: vec![id as u8],
+                },
+            );
+        }
+        assert_eq!(hist.len(), MAX_PIN_HISTORY);
+        assert_eq!(hist.front().unwrap().pin_id, 3);
+        assert_eq!(hist.back().unwrap().pin_id, 12);
+
+        // 更新已有贴图 ID（例如关闭时保存最新位置和缩放）应移至栈顶且不重复
+        push_pin_history(
+            &mut hist,
+            PinHistoryItem {
+                pin_id: 5,
+                origin: PhysicalPoint::new(333, 444),
+                width: 64,
+                height: 48,
+                scale_x: 1.5,
+                scale_y: 1.25,
+                png_bytes: vec![5],
+            },
+        );
+        assert_eq!(hist.len(), MAX_PIN_HISTORY);
+        let top = hist.pop_back().unwrap();
+        assert_eq!(top.pin_id, 5);
+        assert_eq!(top.origin, PhysicalPoint::new(333, 444));
+        assert!((top.scale_x - 1.5).abs() < 1e-5);
+        assert!((top.scale_y - 1.25).abs() < 1e-5);
+        assert_eq!(hist.iter().filter(|it| it.pin_id == 5).count(), 0);
     }
 }

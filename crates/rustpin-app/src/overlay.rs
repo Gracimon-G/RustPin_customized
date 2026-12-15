@@ -42,7 +42,7 @@ use crate::config::AnnotationPrefs;
 use crate::render::{render_monitor_incremental, MonitorCache, MonitorRenderState};
 use crate::session::{
     CaptureOutcome, CaptureSession, HitTarget, PolylineHit, ResizeHandle, ShapeHit, StyleAction,
-    StylePopover, StyleWidget, ToolbarMenu,
+    StylePopover, StyleWidget, TextBoxHit, ToolbarMenu,
 };
 use crate::text::FontSet;
 
@@ -541,6 +541,14 @@ unsafe extern "system" fn overlay_wnd_proc(
                 || shared.session.hit_style_bar(gp).is_some()
             {
                 IDC_HAND
+            } else if let Some(hit) = shared.session.hit_active_text_box(gp) {
+                match hit {
+                    TextBoxHit::ResizeRight => IDC_SIZEWE,
+                    TextBoxHit::ResizeBottom => IDC_SIZENS,
+                    TextBoxHit::ResizeCorner => IDC_SIZENWSE,
+                    TextBoxHit::MoveBorder => IDC_SIZEALL,
+                    TextBoxHit::InsideText => IDC_IBEAM,
+                }
             } else if let Some(hit) = shared.session.hit_active_shape(gp) {
                 match hit {
                     ShapeHit::CornerRadius => IDC_HAND,
@@ -679,9 +687,10 @@ unsafe extern "system" fn overlay_wnd_proc(
             let shared = ctx.shared.borrow();
             let mb = shared.session.monitors[ctx.monitor_index].bounds;
             let ime_pos = if let Some(edit) = &shared.session.canvas.editing_text {
+                let caret = edit.caret_global_rect();
                 Some(POINT {
-                    x: edit.pos.x - mb.x,
-                    y: edit.pos.y - mb.y + edit.font_size as i32 + 4,
+                    x: caret.x - mb.x,
+                    y: caret.bottom() - mb.y + 4,
                 })
             } else if shared.session.canvas.editing_watermark {
                 shared.session.style_bar_layout().and_then(|bar| {
@@ -842,10 +851,14 @@ fn handle_key_down(ctx: &WindowCtx, vk: u16, is_repeat: bool) {
         return;
     }
 
-    // 正在输入文字时，屏蔽单键快捷键，Esc 仅结束本次文字输入。
+    // 正在输入文字时：Enter 插入换行（水印编辑提交），Ctrl+Enter 或 Esc 提交并光栅化文字层。
     if shared.session.canvas.is_editing_text() {
-        if vk == VK_ESCAPE.0 {
+        let ctrl_down = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
+        if vk == VK_ESCAPE.0 || (vk == VK_RETURN.0 && ctrl_down) {
             shared.session.canvas.commit_text();
+            shared.invalidate_all();
+        } else if vk == VK_RETURN.0 {
+            shared.session.canvas.insert_text_newline();
             shared.invalidate_all();
         }
         return;
